@@ -1,0 +1,13 @@
+node_modules/
+auth_info*/
+session*/
+*.pem
+*.key
+.env
+state.json
+history.json
+store.json
+*.db
+*.sqlite
+docs/
+__pycache__/

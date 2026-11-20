@@ -1,0 +1,1429 @@
+const fs = require('fs');
+const cron = require('node-cron');
+const { execSync } = require('child_process');
+const path = require('path');
+const os = require('os');
+const { execFileSync } = require('child_process');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const qrcode = require('qrcode-terminal');
+const pino = require('pino');
+
+let pdfParse = null;
+try { pdfParse = require('pdf-parse'); } catch {}
+
+const ALLOWED_NUMBER = '918892265263';
+const MODEL = 'gemma4:e2b-it-q4_K_M';
+const TAVILY_KEY = process.env.TAVILY_KEY || '';
+const STORE_PATH = './wa-store.json';
+const STATE_PATH = './state.json';
+const DOCS_DIR = './docs';
+const MAX_STORED_MESSAGES = 3000;
+
+if (!fs.existsSync(DOCS_DIR)) fs.mkdirSync(DOCS_DIR, { recursive: true });
+
+const sentIds = new Set();
+const HISTORY_PATH = "./chat-history.json";
+let history = [];
+try {
+  if (fs.existsSync(HISTORY_PATH)) history = JSON.parse(fs.readFileSync(HISTORY_PATH, "utf8")) || [];
+} catch {}
+function saveHistory() {
+  try {
+    while (history.length > 10) history.shift();
+    fs.writeFileSync(HISTORY_PATH, JSON.stringify(history));
+  } catch {}
+}
+let lastTopic = '';
+let isProcessing = false;
+let saveTimer = null;
+
+// Persistent state (auto-reply, exclusions, active folder)
+let autoReplyMode = 'off'; // 'off' | 'away' | 'ai'
+let awayMessage = 'Simplibot: Chandan will reply as soon as he saw u r messages';
+let excludedNumbers = [];
+let activeFolder = '';
+const lastAutoReply = new Map();
+
+try {
+  if (fs.existsSync(STATE_PATH)) {
+    const s = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+    if (s.autoReplyMode) autoReplyMode = s.autoReplyMode;
+    if (s.awayMessage) awayMessage = s.awayMessage;
+    if (Array.isArray(s.excludedNumbers)) excludedNumbers = s.excludedNumbers;
+    if (typeof s.activeFolder === 'string') activeFolder = s.activeFolder;
+  }
+} catch (e) {
+  console.error('State load error:', e.message);
+}
+
+function saveState() {
+  try {
+    fs.writeFileSync(STATE_PATH, JSON.stringify({ autoReplyMode, awayMessage, excludedNumbers, activeFolder }));
+  } catch (e) {
+    console.error('State save error:', e.message);
+  }
+}
+
+// Local WhatsApp message & contact store
+let store = { contacts: {}, messages: [] };
+try {
+  if (fs.existsSync(STORE_PATH)) {
+    store = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+    store.contacts = store.contacts || {};
+    store.messages = store.messages || [];
+  }
+} catch (e) {
+  console.error('Store load error, starting fresh:', e.message);
+}
+
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    try {
+      if (store.messages.length > MAX_STORED_MESSAGES) {
+        store.messages = store.messages.slice(-MAX_STORED_MESSAGES);
+      }
+      fs.writeFileSync(STORE_PATH, JSON.stringify(store));
+    } catch (e) {
+      console.error('Store save error:', e.message);
+    }
+  }, 2000);
+}
+
+function extractText(msg) {
+  const m = msg?.message;
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentWithCaptionMessage?.message?.documentMessage?.caption ||
+    ''
+  ).trim();
+}
+
+function saveContact(id, name) {
+  if (!id || !name) return;
+  store.contacts[id] = name;
+}
+
+function recordMessage(msg) {
+  const jid = msg?.key?.remoteJid || '';
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')) return;
+
+  let text = extractText(msg);
+  if (!text) return;
+
+  const id = msg.key.id || `${jid}:${Date.now()}`;
+  if (store.messages.some((m) => m.id === id)) return;
+
+  const senderJid = msg.key.fromMe ? 'ME' : (msg.key.participant || jid);
+  if (msg.pushName && !msg.key.fromMe) saveContact(senderJid, msg.pushName);
+
+  const tsRaw = Number(msg.messageTimestamp || Math.floor(Date.now() / 1000));
+  const ts = tsRaw > 1e12 ? tsRaw : tsRaw * 1000;
+
+  store.messages.push({
+    id,
+    jid,
+    senderJid,
+    senderName: msg.key.fromMe ? 'You' : (store.contacts[senderJid] || msg.pushName || senderJid.split('@')[0]),
+    chatName: store.contacts[jid] || (jid.endsWith('@g.us') ? 'Group' : (msg.pushName || jid.split('@')[0])),
+    text: text.slice(0, 500),
+    ts
+  });
+  scheduleSave();
+}
+
+// --- Document & Folder Helpers ---
+function getAllDocFiles(dir, relBase = '') {
+  let out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = relBase ? path.join(relBase, entry.name) : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out = out.concat(getAllDocFiles(full, rel));
+    } else if (/\.(txt|md|csv|json|pdf)$/i.test(entry.name)) {
+      out.push({ rel, full });
+    }
+  }
+  return out;
+}
+
+async function readDocText(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.pdf') {
+    if (!pdfParse) return '';
+    const data = await pdfParse(fs.readFileSync(filePath));
+    return data.text || '';
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+async function searchDocs(query) {
+  let targetDir = DOCS_DIR;
+  let relPrefix = '';
+  let cleanQuery = query.trim();
+
+  const folderMatch = cleanQuery.match(/^@([\w\-]+)\s+([\s\S]+)$/);
+  if (folderMatch) {
+    targetDir = path.join(DOCS_DIR, folderMatch[1]);
+    relPrefix = folderMatch[1];
+    cleanQuery = folderMatch[2].trim();
+  }
+
+  const files = getAllDocFiles(targetDir, relPrefix);
+  if (!files.length) return '';
+  const terms = cleanQuery.toLowerCase().replace(/[^\w\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 2);
+  const chunks = [];
+
+  for (const f of files) {
+    try {
+      let text = await readDocText(f.full);
+      const parts = text.match(/[\s\S]{1,450}/g) || [];
+      for (const part of parts) {
+        const lower = part.toLowerCase();
+        const score = terms.reduce((acc, t) => acc + (lower.includes(t) ? 1 : 0), 0);
+        if (score > 0 || parts.length <= 2) {
+          chunks.push({ file: f.rel, score, text: part.replace(/\s+/g, ' ').trim() });
+        }
+      }
+    } catch (e) {
+      console.error('Doc read error:', f.rel, e.message);
+    }
+  }
+  chunks.sort((a, b) => b.score - a.score);
+  return chunks.slice(0, 4).map((c) => `[${c.file}]: ${c.text}`).join('\n');
+}
+
+// --- WhatsApp Search Helpers ---
+function isWhatsAppSearch(text) {
+  return (
+    /^\/wa\s+/i.test(text) ||
+    /\b(last message|latest message|whatsapp|what did .+ say|message from|messages from|msg from|sent by|chat with)\b/i.test(text)
+  );
+}
+
+function searchLocalWhatsApp(query) {
+  const clean = query.replace(/^\/wa\s+/i, '').toLowerCase();
+  const stopWords = new Set([
+    'what', 'whats', "what's", 'is', 'the', 'last', 'latest', 'recent', 'message', 'messages', 'msg',
+    'sent', 'send', 'by', 'from', 'in', 'on', 'whatsapp', 'did', 'say', 'said', 'about', 'to', 'me',
+    'find', 'search', 'check', 'tell', 'show', 'chat', 'with', 'person', 'any', 'of'
+  ]);
+  const terms = clean.replace(/[^\w\s+]/g, ' ').split(/\s+/).filter((w) => w.length >= 2 && !stopWords.has(w));
+
+  if (terms.length === 0) {
+    return store.messages.slice(-10).reverse()
+      .map((m) => `[${new Date(m.ts).toLocaleString('en-IN')}] ${m.senderName} (${m.chatName}): ${m.text}`).join('\n');
+  }
+
+  const matches = [];
+  for (let i = store.messages.length - 1; i >= 0 && matches.length < 12; i--) {
+    const m = store.messages[i];
+    const resolvedSender = (store.contacts[m.senderJid] || m.senderName || '').toLowerCase();
+    const resolvedChat = (store.contacts[m.jid] || m.chatName || '').toLowerCase();
+    const haystack = `${resolvedSender} ${resolvedChat} ${m.senderJid} ${m.jid} ${m.text}`.toLowerCase();
+    if (terms.some((t) => haystack.includes(t))) {
+      const displaySender = store.contacts[m.senderJid] || m.senderName;
+      const displayChat = store.contacts[m.jid] || m.chatName;
+      matches.push(`[${new Date(m.ts).toLocaleString('en-IN')}] ${displaySender} (chat: ${displayChat}): ${m.text}`);
+    }
+  }
+  return matches.join('\n');
+}
+
+// --- Web Search Helpers ---
+function needsWebSearch(text) {
+  const t = text.trim();
+  if (/^\/(local|wa|doc)\s+/i.test(t)) return false;
+  if (/^\/web\s+/i.test(t)) return true;
+  if (/^(hi|hello|hey|yo|good morning|good evening|thanks|thank you|ok|okay|cool|nice|bye|who are you|what can you do|help)\b[!?.]*$/i.test(t)) {
+    return false;
+  }
+  return (
+    t.includes('?') ||
+    /^(who|what|when|where|why|how|which|whose|whom|is|are|was|were|will|can|does|did|tell|check|find|search|latest|news|weather|price|score|match|schedule|update|give)\b/i.test(t) ||
+    t.split(/\s+/).length >= 3
+  );
+}
+
+async function searchWeb(query) {
+  if (!TAVILY_KEY) return '(Tavily API key not set)';
+  try {
+    const res = await fetch('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: TAVILY_KEY,
+        query,
+        search_depth: 'basic',
+        include_answer: true,
+        max_results: 4
+      })
+    });
+    const data = await res.json();
+    const parts = [];
+    if (data.answer) parts.push('Direct Summary: ' + data.answer);
+    for (const r of data.results || []) {
+      const content = (r.content || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      if (content) parts.push(`- ${r.title}: ${content}`);
+    }
+    return parts.join('\n');
+  } catch (e) {
+    console.error('Tavily error:', e.message);
+    return '';
+  }
+}
+
+function buildSearchQuery(prompt) {
+  const clean = prompt.replace(/^\/(web|local|wa|doc)\s+/i, '').trim();
+  const isFollowUp =
+    /^(when|where|what time|which|and|how about|what about|1st|2nd|3rd|first|second|details|more|why|who)\b/i.test(clean) &&
+    clean.split(/\s+/).length <= 7 &&
+    lastTopic;
+  const combined = isFollowUp ? `${lastTopic} ${clean}` : clean;
+  if (!isFollowUp) lastTopic = clean;
+  return combined;
+}
+
+// --- Ollama Chat ---
+async function askOllama(prompt) {
+  try {
+    const cleanPrompt = prompt.replace(/^\/(web|local|wa|doc)\s+/i, '').trim();
+    let userPayload = cleanPrompt;
+
+    if (/^\/doc\s+/i.test(prompt)) {
+      console.log('Searching local docs for:', cleanPrompt);
+      const docSnippets = await searchDocs(cleanPrompt);
+      if (!docSnippets) return 'No matching text found in ~/simplibot/docs. Upload a .txt, .csv, .md, .json, or .pdf file first.';
+      userPayload =
+        `User Question: ${cleanPrompt}\n\n` +
+        `Excerpts from Uploaded Files:\n${docSnippets}\n\n` +
+        `Answer the user's question directly using only the file excerpts above.`;
+    } else if (/^\/(wa|search)\b|\b(whatsapp\s+(chat|msg|message|history)|my\s+(whatsapp|chats|messages)|chat\s+history|indexed\s+messages)\b/i.test(prompt)) {
+      console.log('Searching local WhatsApp store for:', cleanPrompt);
+      const waMatches = searchLocalWhatsApp(prompt);
+      if (waMatches) {
+        userPayload =
+          `User Question: ${cleanPrompt}\n\n` +
+          `Matching WhatsApp Messages (newest first):\n${waMatches}\n\n` +
+          `Answer the user's question directly using these WhatsApp messages. Quote the exact message and timestamp.`;
+      } else {
+        return `No matching messages found in local store yet (${store.messages.length} messages indexed).`;
+      }
+    } else if (needsWebSearch(prompt)) {
+      const searchQuery = buildSearchQuery(prompt);
+      console.log('Searching Tavily for:', searchQuery);
+      const snippets = await searchWeb(searchQuery);
+      if (snippets) {
+        userPayload =
+          `User Question: ${cleanPrompt}\n\n` +
+          `Live Web Facts (Today is ${new Date().toDateString()}):\n` +
+          `${snippets}\n\n` +
+          `Use the web facts above if relevant, along with your own general knowledge and reasoning, to give a helpful, direct answer.`;
+      }
+    }
+
+    history.push({ role: 'user', content: userPayload });
+    while (history.length > 10) history.shift();
+
+    const res = await fetch('http://127.0.0.1:11434/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: MODEL,
+        think: false,
+        options: { temperature: 0.2, num_ctx: 2048, use_mmap: true, use_mlock: false },
+        messages: [
+          {
+            role: 'system',
+            content: "You are Simplibot, a helpful, smart personal AI assistant on WhatsApp. If web facts, files, or WhatsApp messages are provided, use them as helpful context—otherwise use your own general knowledge and reasoning to analyze, summarize, or answer naturally. Never say \"The provided sources do not contain...\" or refuse because something is not in the context."
+          },
+          ...history
+        ],
+        stream: false
+      })
+    });
+
+    const data = await res.json();
+    const reply = (data.message?.content || data.message?.thinking || '').trim() || '(Empty response)';
+    history.push({ role: 'assistant', content: reply });
+    saveHistory();
+    return reply;
+  } catch (e) {
+    return 'Error talking to Ollama: ' + e.message;
+  }
+}
+
+
+const WHISPER_BIN = path.join(process.env.HOME, 'whisper.cpp/build/bin/whisper-cli');
+const WHISPER_MODEL = path.join(process.env.HOME, 'whisper.cpp/models/ggml-tiny.bin');
+let lowBatteryAlertSent = false;
+let callReplyEnabled = true;
+let menuActive = false;
+let translateTarget = '';
+
+function getBatteryInfo() {
+  try {
+    const out = execFileSync('termux-battery-status', [], { timeout: 5000 }).toString();
+    return JSON.parse(out);
+  } catch {
+    return null;
+  }
+}
+
+function getPhoneStatus() {
+  const bat = getBatteryInfo();
+  const batText = bat
+    ? `${bat.percentage}% (${bat.status}, ${bat.temperature}°C)`
+    : 'Unavailable (install Termux:API app)';
+  const freeMB = Math.round(os.freemem() / 1024 / 1024);
+  const totalMB = Math.round(os.totalmem() / 1024 / 1024);
+  const upMins = Math.floor(process.uptime() / 60);
+  const upText = upMins >= 60 ? `${Math.floor(upMins / 60)}h ${upMins % 60}m` : `${upMins}m`;
+  const docCount = getAllDocFiles(DOCS_DIR).length;
+
+  return `*Simplibot Server Status*
+• Battery: ${batText}
+• Free RAM: ${freeMB} MB / ${totalMB} MB
+• Bot Uptime: ${upText}
+• Auto-Reply: ${autoReplyMode.toUpperCase()} (${excludedNumbers.length} excluded)
+• Indexed WA Msgs: ${store.messages.length}
+• Uploaded Docs: ${docCount} (folder: ${activeFolder || 'root'})`;
+}
+
+function transcribeVoice(oggBuffer) {
+  const oggPath = path.join(__dirname, 'tmp-voice.ogg');
+  const wavPath = path.join(__dirname, 'tmp-voice.wav');
+  try {
+    fs.writeFileSync(oggPath, oggBuffer);
+    execFileSync('ffmpeg', ['-y', '-i', oggPath, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavPath], { stdio: 'ignore' });
+    const out = execFileSync(WHISPER_BIN, ['-m', WHISPER_MODEL, '-f', wavPath, '-l', 'auto', '-nt', '-t', '4'], { timeout: 60000 }).toString();
+    return out.replace(/\s+/g, ' ').trim();
+  } finally {
+    try { fs.unlinkSync(oggPath); } catch {}
+    try { fs.unlinkSync(wavPath); } catch {}
+  }
+}
+
+
+// --- Headless Workflow Engine (workflows.json) ---
+const WORKFLOWS_PATH = './workflows.json';
+let workflows = [];
+let cronJobs = [];
+
+async function runWorkflow(wf, sock) {
+  let prev = '';
+    console.log('Running workflow:', wf.name);
+  for (const step of wf.steps || []) {
+    const fill = (s) => String(s || '').replace(/\{\{prev\}\}/g, prev);
+    try {
+      if (step.type === 'web') {
+        const qStr = fill(step.query);
+        const rm = qStr.match(/from\s+(.+?)\s+to\s+(.+?)(?:\s+(?:at|every|on|in)\b|$)/i);
+        let webRes;
+        if (rm && /route|map|dir/i.test(qStr + " " + (wf.name || ""))) {
+          const orig = encodeURIComponent(rm[1].trim());
+          const dest = encodeURIComponent(rm[2].trim());
+          webRes = `🚗 *Directions:*\nhttps://www.google.com/maps/dir/?api=1&origin=${orig}&destination=${dest}&travelmode=driving`;
+        } else {
+          webRes = await searchWeb(qStr);
+        }
+        prev = step.append ? (prev + '\n\n' + webRes).trim() : webRes;
+      } else if (step.type === 'http') {
+        const res = await fetch(fill(step.url), {
+          method: step.method || 'GET',
+          headers: step.headers || { 'Content-Type': 'application/json' },
+          body: step.body ? fill(typeof step.body === 'string' ? step.body : JSON.stringify(step.body)) : undefined
+        });
+        prev = await res.text();
+      } else if (step.type === 'ai') {
+        const res = await fetch('http://127.0.0.1:11434/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: MODEL,
+            think: false,
+            options: { temperature: 0.2, num_ctx: 2048, use_mmap: true, use_mlock: false },
+            messages: [{ role: 'user', content: fill(step.prompt) }],
+            stream: false
+          })
+        });
+        const data = await res.json();
+        prev = (data.message?.content || data.message?.thinking || '').trim();
+      } else if (step.type === 'shell') {
+        prev = execSync(fill(step.command), { timeout: 60000 }).toString().trim();
+      } else if (step.type === 'wa') {
+        if (prev && prev.includes("google.com/maps") && step.message && !step.message.includes("{{prev}}") && !step.message.includes("google.com/maps")) {
+          step.message = step.message + "\n" + prev;
+        }
+        const target = (!step.to || step.to === 'self')
+          ? ALLOWED_NUMBER + '@s.whatsapp.net'
+          : (step.to.includes('@') ? step.to : step.to.replace(/\D/g, '') + '@s.whatsapp.net');
+        const sent = await sock.sendMessage(target, { text: fill(step.text || '{{prev}}') });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+      }
+    } catch (e) {
+      prev = `Error in ${step.type} step: ${e.message}`;
+      console.error('Workflow error:', wf.name, prev);
+    }
+  }
+  return prev;
+}
+
+function saveWorkflows() {
+  try {
+    fs.writeFileSync(WORKFLOWS_PATH, JSON.stringify(workflows, null, 2));
+  } catch (e) {
+    console.error('Workflows save error:', e.message);
+  }
+}
+
+function loadWorkflows(sock) {
+  for (const job of cronJobs) job.stop();
+  cronJobs = [];
+  workflows = [];
+  if (!fs.existsSync(WORKFLOWS_PATH)) return;
+  try {
+    workflows = JSON.parse(fs.readFileSync(WORKFLOWS_PATH, 'utf8')) || [];
+    for (const wf of workflows) {
+      if (!wf.paused && wf.trigger?.type === 'cron' && cron.validate(wf.trigger.schedule)) {
+        const job = cron.schedule(wf.trigger.schedule, () => runWorkflow(wf, sock));
+        cronJobs.push(job);
+      }
+    }
+    console.log(`Loaded ${workflows.length} workflows (${cronJobs.length} scheduled).`);
+  } catch (e) {
+    console.error('Workflows load error:', e.message);
+  }
+}
+
+// --- WhatsApp Socket ---
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState('./auth');
+  const sock = makeWASocket({
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('contacts.upsert', (contacts) => {
+    for (const c of contacts || []) saveContact(c.id, c.name || c.notify || c.verifiedName);
+    scheduleSave();
+  });
+
+  sock.ev.on('contacts.update', (contacts) => {
+    for (const c of contacts || []) saveContact(c.id, c.name || c.notify || c.verifiedName);
+    scheduleSave();
+  });
+
+  // --- Call Handler: Auto-reject incoming WhatsApp calls & send reply ---
+  const handledCalls = new Set();
+  sock.ev.on('call', async (calls) => {
+    if (!callReplyEnabled) return;
+    for (const call of calls) {
+      console.log('📞 Call event:', JSON.stringify(call));
+      if (call.status === 'offer' && !handledCalls.has(call.id)) {
+        handledCalls.add(call.id);
+        setTimeout(() => handledCalls.delete(call.id), 60000);
+        const callerJid = call.from || call.chatId;
+        try {
+          await sock.rejectCall(call.id, callerJid);
+          console.log('✅ Rejected call:', call.id, 'from', callerJid);
+        } catch (e) {
+          console.error('❌ rejectCall error:', e.message);
+        }
+        try {
+          if (callReplyEnabled && callerJid) {
+            const sent = await sock.sendMessage(callerJid, {
+              text: "🤖 *Simplibot:* I'm currently away or busy. Please leave a text message or a voice note here, and I'll review it when I'm back!"
+            });
+            if (sent?.key?.id) sentIds.add(sent.key.id);
+          }
+        } catch (e) {
+          console.error('❌ Call auto-reply send error:', e.message);
+        }
+      }
+    }
+  });
+
+  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      console.log('\nScan this QR code from WhatsApp -> Linked Devices:\n');
+      qrcode.generate(qr, { small: true });
+    }
+    if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      if (code !== DisconnectReason.loggedOut) {
+        console.log('Reconnecting WhatsApp... code:', code);
+        setTimeout(start, 3000);
+      } else {
+        console.log('Logged out. Delete ~/simplibot/auth and restart to re-link.');
+      }
+    } else if (connection === 'open') {
+      if (!sock._botPrefixed) {
+        const origSend = sock.sendMessage.bind(sock);
+        sock.sendMessage = (to, content, opts) => {
+          if (content && typeof content === "object") {
+            content = { ...content };
+            if (typeof content.text === "string" && !content.text.startsWith("🤖")) {
+              content.text = "🤖 " + content.text;
+            } else if (typeof content.caption === "string" && !content.caption.startsWith("🤖")) {
+              content.caption = "🤖 " + content.caption;
+            } else if ((content.image || content.document || content.video || content.audio) && !content.caption && !content.text) {
+              content.caption = "🤖";
+            }
+          }
+          return origSend(to, content, opts);
+        };
+        sock._botPrefixed = true;
+      }
+      loadWorkflows(sock);
+      console.log(`Simplibot connected (Gemma 4 E2B + Vision + Voice + Tavily + WA Search + Docs + Auto-Reply + Maps | ${store.messages.length} msgs indexed)`);
+      if (!global.batteryInterval) {
+        global.batteryInterval = setInterval(async () => {
+          const bat = getBatteryInfo();
+          if (!bat) return;
+          if (bat.percentage <= 20 && bat.status === 'DISCHARGING' && !lowBatteryAlertSent) {
+            lowBatteryAlertSent = true;
+            const selfJid = ALLOWED_NUMBER + '@s.whatsapp.net';
+            const sent = await sock.sendMessage(selfJid, { text: `⚠️ *Low Battery Alert:* Server phone is at ${bat.percentage}%. Please plug in the charger.` });
+            if (sent?.key?.id) sentIds.add(sent.key.id);
+          } else if (bat.percentage > 25 || bat.status === 'CHARGING') {
+            lowBatteryAlertSent = false;
+          }
+        }, 15 * 60 * 1000);
+      }
+    }
+  });
+
+  
+  
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    for (const msg of messages) {
+      if (!sentIds.has(msg.key.id)) recordMessage(msg);
+    }
+
+    if (type !== 'notify') return;
+    for (const msg of messages) {
+      if (!msg.message || sentIds.has(msg.key.id)) continue;
+
+      const jid = msg.key.remoteJid || '';
+      const myLid = sock.user?.lid ? sock.user.lid.split(':')[0].split('@')[0] : '';
+      const isSelfChat =
+        jid.startsWith(ALLOWED_NUMBER + '@') ||
+        (myLid && jid.startsWith(myLid + '@'));
+
+      let text = extractText(msg);
+      const hasMedia = !!(msg.message.imageMessage || msg.message.audioMessage || msg.message.documentMessage || msg.message.documentWithCaptionMessage);
+      if (!text && !hasMedia) continue;
+
+      // --- Auto-reply for incoming 1-on-1 DMs ---
+      if (!isSelfChat) {
+        const senderDigits = (msg.key.remoteJidAlt || jid).split('@')[0].replace(/\D/g, '');
+        const isExcluded = excludedNumbers.some((num) => {
+          const clean = num.replace(/\D/g, '');
+          return clean && (senderDigits === clean || senderDigits.endsWith(clean) || clean.endsWith(senderDigits));
+        });
+        if (isExcluded || autoReplyMode === 'off' || msg.key.fromMe || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@newsletter') || !text) {
+          continue;
+        }
+        const now = Date.now();
+        const cooldown = autoReplyMode === 'away' ? 300000 : 15000;
+        if (now - (lastAutoReply.get(jid) || 0) < cooldown) continue;
+        lastAutoReply.set(jid, now);
+
+        if (autoReplyMode === 'away') {
+          const sent = await sock.sendMessage(jid, { text: awayMessage });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+          console.log('Auto-replied (away) to:', jid);
+        } else if (autoReplyMode === 'ai' && !isProcessing) {
+          isProcessing = true;
+        await sock.sendPresenceUpdate("composing", jid).catch(() => {});
+          try {
+            await sock.sendPresenceUpdate('composing', jid);
+            const res = await fetch('http://127.0.0.1:11434/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                model: MODEL,
+                think: false,
+                options: { temperature: 0.3, num_ctx: 1024, use_mmap: true, use_mlock: false },
+                messages: [
+                  { role: 'system', content: 'You are Simplibot replying on WhatsApp on behalf of Chandan while he is busy. Keep it brief, polite, and natural in 1-2 sentences.' },
+                  { role: 'user', content: text }
+                ],
+                stream: false
+              })
+            });
+            const data = await res.json();
+            const reply = (data.message?.content || '').trim() || awayMessage;
+            const sent = await sock.sendMessage(jid, { text: reply });
+            if (sent?.key?.id) sentIds.add(sent.key.id);
+            console.log('Auto-replied (AI) to:', jid);
+          } catch (e) {
+            console.error('Auto-reply AI error:', e.message);
+          } finally {
+            await sock.sendPresenceUpdate('paused', jid);
+            isProcessing = false;
+          }
+        }
+        continue;
+      }
+
+      // --- Self-Chat: Interactive Numbered Menu (hi) ---
+      const menuSections = [
+        {
+          heading: '⚡ *Workflows & Automation*',
+          items: [
+            { num: '1', cmd: '/workflows', label: 'List all scheduled & manual workflows' },
+            { num: '2', cmd: '/run morning', label: 'Run morning briefing now' },
+            { num: '3', cmd: '/run backup', label: 'Run backup now' },
+            { num: '4', cmd: '/run <name>', label: 'Run any custom workflow' },
+            { num: '5', cmd: '/addwf', label: 'Create workflow in plain English' },
+      `• /map <place> — Google Maps pin link\n` +
+      `• /route <from> to <to> — Google Maps directions link\n` +
+            { num: '6', cmd: '/pause <name>', label: 'Pause a scheduled workflow' },
+            { num: '7', cmd: '/resume <name>', label: 'Resume a paused workflow' },
+            { num: '8', cmd: '/delworkflow <name>', label: 'Delete a workflow' },
+            { num: '9', cmd: '/reload', label: 'Reload workflows.json' }
+          ]
+        },
+        {
+          heading: '🌐 *Translation & Voice*',
+          items: [
+            { num: '10', cmd: '/tr <lang> <text>', label: 'Offline text translation' },
+            { num: '11', cmd: '/translate <lang|off>', label: 'Offline voice note translation mode' }
+          ]
+        },
+        {
+          heading: '📁 *Document & File Management*',
+          items: [
+            { num: '12', cmd: '/folders', label: 'List document categories/folders' },
+            { num: '13', cmd: '/upload', label: 'Save document/file into local storage' },
+            { num: '14', cmd: '/deldoc <name>', label: 'Delete a stored document' }
+          ]
+        },
+        {
+          heading: '🔍 *Search & Chat Memory*',
+          items: [
+            { num: '15', cmd: '/search <query>', label: 'Search indexed WhatsApp chat history' },
+            { num: '16', cmd: '/history', label: 'Show recent persistent chat memory' }
+          ]
+        },
+        {
+          heading: '🖥️ *System, Vision & Help*',
+          items: [
+            { num: '17', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
+            { num: '18', cmd: '/vision', label: 'Analyze attached image with Gemma 4' },
+            { num: '19', cmd: '/cmd', label: 'Show full command list' }
+          ]
+        }
+      ];
+
+      const quickMenu = {};
+      for (const sec of menuSections) {
+        for (const item of sec.items) quickMenu[item.num] = item;
+      }
+
+      if (/^hi$/i.test(text.trim())) {
+        menuActive = true;
+        const body = menuSections.map((sec) => {
+          const rows = sec.items
+            .map((i) => `  *${i.num}.* ${i.cmd} — ${i.label}`)
+            .join('\n');
+          return `${sec.heading}\n${rows}`;
+        }).join('\n\n');
+
+        const sent = await sock.sendMessage(jid, {
+          text: `👋 *Simplibot Menu*\nReply with a number (1-19):\n\n${body}`
+        });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      if (menuActive && quickMenu[text.trim()]) {
+        menuActive = false;
+        text = quickMenu[text.trim()].cmd;
+      } else if (menuActive) {
+        menuActive = false;
+      }
+
+      // --- Self-Chat: Voice Note Transcription ---
+      if (msg.message.audioMessage) {
+        if (isProcessing) {
+          const busyMsg = await sock.sendMessage(jid, { text: 'Still processing previous message, please wait...' });
+          if (busyMsg?.key?.id) sentIds.add(busyMsg.key.id);
+          continue;
+        }
+        isProcessing = true;
+        await sock.sendPresenceUpdate("composing", jid).catch(() => {});
+        console.log('Incoming voice note...');
+        try {
+          await sock.sendPresenceUpdate('composing', jid);
+          const buf = await downloadMediaMessage(msg, 'buffer', {});
+          const transcript = transcribeVoice(buf);
+          console.log('Transcribed:', transcript);
+          if (!transcript) {
+            const sent = await sock.sendMessage(jid, { text: '(Could not hear any speech in that voice note.)' });
+            if (sent?.key?.id) sentIds.add(sent.key.id);
+          } else if (translateTarget) {
+            const res = await fetch('http://127.0.0.1:11434/api/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                model: MODEL,
+                think: false,
+                options: { temperature: 0.1, num_ctx: 2048, use_mmap: true, use_mlock: false },
+                messages: [
+                  { role: 'system', content: `You are a precise offline translator. Translate the user's text into ${translateTarget}. Output ONLY the translation, with no extra notes or explanations.` },
+                  { role: 'user', content: transcript }
+                ],
+                stream: false
+              })
+            });
+            const data = await res.json();
+            const translated = (data.message?.content || '').trim();
+            const sent = await sock.sendMessage(jid, { text: `🎤 *Heard:* ${transcript}\n🌐 *${translateTarget}:* ${translated}` });
+            if (sent?.key?.id) sentIds.add(sent.key.id);
+          } else {
+            const reply = await askOllama(transcript);
+            const sent = await sock.sendMessage(jid, { text: `🎤 *Heard:* ${transcript}\n\n${reply}` });
+            if (sent?.key?.id) sentIds.add(sent.key.id);
+          }
+        } catch (e) {
+          console.error('Voice note error:', e.message);
+          const errMsg = await sock.sendMessage(jid, { text: 'Voice error: ' + e.message });
+          if (errMsg?.key?.id) sentIds.add(errMsg.key.id);
+        } finally {
+          await sock.sendPresenceUpdate('paused', jid);
+          isProcessing = false;
+        }
+        continue;
+      }
+
+      // --- Self-Chat: Image Vision ---
+      if (msg.message.imageMessage) {
+        if (isProcessing) {
+          const busyMsg = await sock.sendMessage(jid, { text: 'Still processing previous message, please wait...' });
+          if (busyMsg?.key?.id) sentIds.add(busyMsg.key.id);
+          continue;
+        }
+        isProcessing = true;
+        await sock.sendPresenceUpdate("composing", jid).catch(() => {});
+        console.log('Incoming image. Caption:', text || '(none)');
+        try {
+          await sock.sendPresenceUpdate('composing', jid);
+          const buf = await downloadMediaMessage(msg, 'buffer', {});
+          const base64Img = buf.toString('base64');
+          const prompt = text || 'Extract all visible text, numbers, dates, and key details from this image clearly.';
+          const res = await fetch('http://127.0.0.1:11434/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: MODEL,
+              think: false,
+              options: { temperature: 0.2, num_ctx: 2048, use_mmap: true, use_mlock: false },
+              messages: [{ role: 'user', content: prompt, images: [base64Img] }],
+              stream: false
+            })
+          });
+          const data = await res.json();
+          const reply = (data.message?.content || data.message?.thinking || '').trim() || '(Could not read image)';
+          history.push({ role: 'user', content: '[Image] ' + prompt });
+          history.push({ role: 'assistant', content: reply });
+          saveHistory();
+          const sent = await sock.sendMessage(jid, { text: reply });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+          console.log('Replied to image.');
+        } catch (e) {
+          console.error('Image error:', e.message);
+          const errMsg = await sock.sendMessage(jid, { text: 'Image error: ' + e.message });
+          if (errMsg?.key?.id) sentIds.add(errMsg.key.id);
+        } finally {
+          await sock.sendPresenceUpdate('paused', jid);
+          isProcessing = false;
+        }
+        continue;
+      }
+
+      // --- Self-Chat: Document Upload ---
+      const docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage?.message?.documentMessage;
+      if (docMsg) {
+        try {
+          const fileName = (docMsg.fileName || 'file_' + Date.now() + '.txt').replace(/[^\w.\-]/g, '_');
+          const buf = await downloadMediaMessage(msg, 'buffer', {});
+          const saveDir = activeFolder ? path.join(DOCS_DIR, activeFolder) : DOCS_DIR;
+          if (!fs.existsSync(saveDir)) fs.mkdirSync(saveDir, { recursive: true });
+          fs.writeFileSync(path.join(saveDir, fileName), buf);
+          const loc = activeFolder ? `docs/${activeFolder}/${fileName}` : `docs/${fileName}`;
+          const sent = await sock.sendMessage(jid, {
+            text: `Saved to ${loc}\nAsk questions with: /doc <question>` + (activeFolder ? ` or /doc @${activeFolder} <question>` : '')
+          });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+        } catch (e) {
+          console.error('File upload error:', e.message);
+        }
+        continue;
+      }
+
+      // --- Self-Chat: Clear Chat Memory (/clear) ---
+      if (/^\/(clear|reset)$/i.test(text)) {
+        history = [];
+        lastTopic = '';
+        saveHistory();
+        const sent = await sock.sendMessage(jid, { text: 'Chat memory cleared. Starting fresh!' });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Server Phone Status (/status) ---
+      if (/^\/status$/i.test(text)) {
+        const sent = await sock.sendMessage(jid, { text: getPhoneStatus() });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Workflows (/workflows, /run, /reload) ---
+      if (/^\/workflows$/i.test(text)) {
+        const list = workflows.length
+          ? workflows.map((w) => `• *${w.name}*${w.paused ? ' [PAUSED]' : ''} — ${w.trigger?.type === 'cron' ? 'cron (' + w.trigger.schedule + ')' : 'manual (/run ' + w.name + ')'}`).join('\n')
+          : 'No workflows configured in workflows.json.';
+        const sent = await sock.sendMessage(jid, { text: '*Configured Workflows*\n' + list + '\n\nUse /run <name> to trigger, or /reload after editing workflows.json.' });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      if (/^\/reload$/i.test(text)) {
+        loadWorkflows(sock);
+        const sent = await sock.sendMessage(jid, { text: `Reloaded workflows.json (${workflows.length} total, ${cronJobs.length} scheduled).` });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      if (/^\/(pause|resume)\b/i.test(text)) {
+        const isPause = /^\/pause\b/i.test(text);
+        const name = text.replace(/^\/(pause|resume)\s*/i, '').trim().toLowerCase();
+        const wf = workflows.find((w) => w.name.toLowerCase() === name);
+        let replyText = '';
+        if (!name) {
+          replyText = `Usage: /${isPause ? 'pause' : 'resume'} <workflow_name>`;
+        } else if (!wf) {
+          replyText = `Workflow "${name}" not found. Send /workflows to see available ones.`;
+        } else {
+          wf.paused = isPause;
+          saveWorkflows();
+          loadWorkflows(sock);
+          replyText = `Workflow *${wf.name}* is now ${isPause ? 'PAUSED ⏸️' : 'RESUMED ▶️'}.`;
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      if (/^\/(delworkflow|delwf)\b/i.test(text)) {
+        const name = text.replace(/^\/(delworkflow|delwf)\s*/i, '').trim().toLowerCase();
+        const idx = workflows.findIndex((w) => w.name.toLowerCase() === name);
+        let replyText = '';
+        if (!name) {
+          replyText = 'Usage: /delworkflow <workflow_name>';
+        } else if (idx === -1) {
+          replyText = `Workflow "${name}" not found. Send /workflows to see available ones.`;
+        } else {
+          const removed = workflows.splice(idx, 1)[0];
+          saveWorkflows();
+          loadWorkflows(sock);
+          replyText = `Deleted workflow: *${removed.name}* 🗑️`;
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      if (/^\/(addworkflow|addwf)\b/i.test(text)) {
+        const desc = text.replace(/^\/(addworkflow|addwf)\s*/i, '').trim();
+        if (!desc) {
+          const sent = await sock.sendMessage(jid, { text: 'Usage: /addwf <plain English description>\nExample: /addwf Every day at 9pm check Bengaluru weather and send me a short summary' });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+          continue;
+        }
+        if (isProcessing) {
+          const busyMsg = await sock.sendMessage(jid, { text: 'Still processing previous message, please wait...' });
+          if (busyMsg?.key?.id) sentIds.add(busyMsg.key.id);
+          continue;
+        }
+        isProcessing = true;
+        await sock.sendPresenceUpdate("composing", jid).catch(() => {});
+        try {
+          await sock.sendPresenceUpdate('composing', jid);
+          const schemaPrompt = `Convert this request into a single JSON workflow object. Return ONLY valid JSON matching this schema:
+{
+  "name": "short_lowercase_name",
+  "trigger": { "type": "cron", "schedule": "0 21 * * *" } OR { "type": "command" },
+  "steps": [
+    { "type": "web", "query": "search query" },
+    { "type": "ai", "prompt": "instruction using {{prev}}" },
+    { "type": "shell", "command": "termux command" },
+    { "type": "wa", "to": "self", "text": "message using {{prev}}" }
+  ]
+}
+Rules:
+- Use "cron" trigger if a time/schedule is mentioned (5-field cron: min hour dom mon dow). Otherwise use "command".
+- Always end with a "wa" step to "self" unless told otherwise.
+- Output of each step is passed to the next as {{prev}}.
+
+User request: ${desc}`;
+
+          const res = await fetch('http://127.0.0.1:11434/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: MODEL,
+              think: false,
+              format: 'json',
+              options: { temperature: 0.1, num_ctx: 2048, use_mmap: true, use_mlock: false },
+              messages: [{ role: 'user', content: schemaPrompt }],
+              stream: false
+            })
+          });
+          const data = await res.json();
+          const raw = (data.message?.content || '').trim();
+          const wf = JSON.parse(raw);
+
+          if (!wf.name || !Array.isArray(wf.steps) || wf.steps.length === 0) {
+            throw new Error('Missing workflow name or steps.');
+          }
+          wf.name = String(wf.name).toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+          if (wf.trigger?.type === 'cron' && !cron.validate(wf.trigger.schedule)) {
+            throw new Error('Invalid cron schedule generated: ' + wf.trigger.schedule);
+          }
+
+          // Strip AI step and bind {{prev}} ONLY when /addwf explicitly asks for a Google Map route
+          if (/google\s*maps?\s*route|map\s*route/i.test(text || "") && Array.isArray(wf.steps)) {
+            wf.steps = wf.steps.filter(s => s.type !== "ai");
+            const waStep = wf.steps.find(s => s.type === "wa");
+            if (waStep) { waStep.text = "{{prev}}"; waStep.message = "{{prev}}"; }
+          }
+
+          const existingIdx = workflows.findIndex((w) => w.name === wf.name);
+          if (existingIdx >= 0) workflows[existingIdx] = wf;
+          else workflows.push(wf);
+
+          saveWorkflows();
+          loadWorkflows(sock);
+
+          const trigText = wf.trigger?.type === 'cron' ? `cron (${wf.trigger.schedule})` : `manual (/run ${wf.name})`;
+          const stepList = wf.steps.map((s, i) => `${i + 1}. ${s.type}`).join(' → ');
+          const sent = await sock.sendMessage(jid, {
+            text: `✅ Created workflow: *${wf.name}*\n• Trigger: ${trigText}\n• Pipeline: ${stepList}\n\nTest it now with: /run ${wf.name}`
+          });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+        } catch (e) {
+          console.error('Add workflow error:', e.message);
+          const sent = await sock.sendMessage(jid, { text: 'Could not create workflow: ' + e.message + '\nTry phrasing the time and steps a bit more clearly.' });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+        } finally {
+          await sock.sendPresenceUpdate('paused', jid);
+          isProcessing = false;
+        }
+        continue;
+      }
+
+      if (/^\/run\b/i.test(text)) {
+        const name = text.replace(/^\/run\s*/i, '').trim().toLowerCase();
+        const wf = workflows.find((w) => w.name.toLowerCase() === name);
+        if (!wf) {
+          const sent = await sock.sendMessage(jid, { text: `Workflow "${name}" not found. Send /workflows to see available ones.` });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+        } else {
+          const ack = await sock.sendMessage(jid, { text: `Running workflow: *${wf.name}*...` });
+          if (ack?.key?.id) sentIds.add(ack.key.id);
+          await runWorkflow(wf, sock);
+        }
+        continue;
+      }
+
+      // --- Self-Chat: Offline Voice Translation (/translate) ---
+      if (/^\/translate\b/i.test(text)) {
+        const arg = text.replace(/^\/translate\s*/i, '').trim();
+        let replyText = '';
+        if (!arg) {
+          replyText = translateTarget
+            ? `🌐 Voice translation is ON (target: *${translateTarget}*).\nSend /translate off to disable.`
+            : 'Usage: /translate <language> (e.g. /translate Kannada)\nSend /translate off to return to normal voice chat.';
+        } else if (/^(off|stop|disable)$/i.test(arg)) {
+          translateTarget = '';
+          replyText = '🌐 Voice translation turned *OFF*. Voice notes will now chat normally with Gemma 4.';
+        } else {
+          translateTarget = arg.charAt(0).toUpperCase() + arg.slice(1);
+          replyText = `🌐 Voice translation *ON* → *${translateTarget}*.\nSend any voice note in any language to translate it offline.`;
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: One-Off Text Translation (/tr <lang> <text>) ---
+      if (/^\/tr\b/i.test(text)) {
+        const match = text.match(/^\/tr\s+(\S+)\s+([\s\S]+)$/i);
+        if (!match) {
+          const sent = await sock.sendMessage(jid, { text: 'Usage: /tr <language> <text>\nExample: /tr Kannada Where is the nearest metro station?' });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+          continue;
+        }
+        const targetLang = match[1].charAt(0).toUpperCase() + match[1].slice(1);
+        const phrase = match[2].trim();
+        if (isProcessing) {
+          const busyMsg = await sock.sendMessage(jid, { text: 'Still processing previous message, please wait...' });
+          if (busyMsg?.key?.id) sentIds.add(busyMsg.key.id);
+          continue;
+        }
+        isProcessing = true;
+        await sock.sendPresenceUpdate("composing", jid).catch(() => {});
+        try {
+          await sock.sendPresenceUpdate('composing', jid);
+          const res = await fetch('http://127.0.0.1:11434/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              model: MODEL,
+              think: false,
+              options: { temperature: 0.1, num_ctx: 2048, use_mmap: true, use_mlock: false },
+              messages: [
+                { role: 'system', content: `You are an expert multilingual translator specializing in Indian languages. The user may input text in native script (Devanagari, Kannada, etc.), English, or Romanized/transliterated form (Hinglish or Kanglish like 'kaise ho' or 'nimage hegide'). Accurately understand the intended meaning and translate it strictly into ${targetLang}. Output ONLY the final translation with zero commentary or labels.` },
+                { role: 'user', content: phrase }
+              ],
+              stream: false
+            })
+          });
+          const data = await res.json();
+          const translated = (data.message?.content || '').trim();
+          const sent = await sock.sendMessage(jid, { text: `🌐 *${targetLang}:* ${translated}` });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+        } catch (e) {
+          const sent = await sock.sendMessage(jid, { text: 'Translation error: ' + e.message });
+          if (sent?.key?.id) sentIds.add(sent.key.id);
+        } finally {
+          await sock.sendPresenceUpdate('paused', jid);
+          isProcessing = false;
+        }
+        continue;
+      }
+
+      if (text.trim() === "/loc") {
+        require("child_process").exec("termux-location -p network", (err, out) => {
+          if (err) return sock.sendMessage(msg.key.remoteJid, { text: "⚠️ Enable Location & install Termux:API app." });
+          try {
+            const d = JSON.parse(out);
+            sock.sendMessage(msg.key.remoteJid, { text: `📍 *Current Location:*\nhttps://maps.google.com/?q=${d.latitude},${d.longitude}` });
+          } catch { sock.sendMessage(msg.key.remoteJid, { text: "⚠️ Could not parse GPS coordinates." }); }
+        });
+        return;
+      }
+      if (text.toLowerCase().startsWith("/map ")) {
+        const q = encodeURIComponent(text.slice(5).trim());
+        await sock.sendMessage(msg.key.remoteJid, { text: `🗺️ *Google Maps:*\nhttps://www.google.com/maps/search/?api=1&query=${q}` });
+        return;
+      }
+      if (text.toLowerCase().startsWith("/route ")) {
+        const parts = text.slice(7).split(/\s+to\s+/i);
+        if (parts.length === 2) {
+          const orig = encodeURIComponent(parts[0].trim()), dest = encodeURIComponent(parts[1].trim());
+          await sock.sendMessage(msg.key.remoteJid, { text: `🚗 *Directions:*\nhttps://www.google.com/maps/dir/?api=1&origin=${orig}&destination=${dest}` });
+        } else {
+          await sock.sendMessage(msg.key.remoteJid, { text: "Usage: /route <origin> to <destination>" });
+        }
+        return;
+      }
+      // --- Self-Chat: Call Auto-Reply Toggle (/callreply) ---
+      if (/^\/callreply\b/i.test(text)) {
+        const arg = text.replace(/^\/callreply\s*/i, '').trim();
+        let replyText = '';
+        if (!arg) {
+          replyText = `📞 Call auto-reply is currently *${callReplyEnabled ? 'ON ✅' : 'OFF ❌'}*.\nUse /callreply on or /callreply off to toggle.`;
+        } else if (/^(on|enable|true)$/i.test(arg)) {
+          callReplyEnabled = true;
+          replyText = '📞 Call auto-reply turned *ON*. Incoming calls will be automatically rejected with a "leave a voice note" message.';
+        } else if (/^(off|disable|false)$/i.test(arg)) {
+          callReplyEnabled = false;
+          replyText = '📞 Call auto-reply turned *OFF*. Incoming calls will ring normally.';
+        } else {
+          replyText = 'Usage: /callreply on or /callreply off';
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }      // --- Self-Chat: Smart TV Control via ADB (/tv, /vol, /mute, /home) ---
+      if (/^\/(tv|vol|mute|unmute|home)\b/i.test(text)) {
+        const { exec } = require("child_process");
+        const parts = text.trim().split(/\s+/);
+        const cmd = parts[0].toLowerCase();
+        const arg = parts.slice(1).join(" ").toLowerCase();
+        let pyCmd = "", count = 1, replyText = "";
+
+        if (cmd === "/tv") {
+          if (/^(on|wake)$/.test(arg)) { pyCmd = "POWER"; replyText = "📺 Waking up TV..."; }
+          else if (/^(off|sleep)$/.test(arg)) { pyCmd = "KEYCODE_POWER"; replyText = "📺 Putting TV to sleep..."; }
+          else { replyText = "Usage: /tv on or /tv off"; }
+        } else if (cmd === "/vol") {
+          const numMatch = arg.match(/\d+/);
+          const num = numMatch ? parseInt(numMatch[0], 10) : null;
+          if (/\b(up|\+)\b/.test(arg)) {
+            pyCmd = "KEYCODE_VOLUME_UP";
+            count = num ? Math.max(1, Math.min(15, num > 15 ? Math.round((num / 100) * 15) : num)) : 2;
+            replyText = `🔊 TV Volume UP (+${count} steps)`;
+          } else if (/\b(down|-)\b/.test(arg)) {
+            pyCmd = "KEYCODE_VOLUME_DOWN";
+            count = num ? Math.max(1, Math.min(15, num > 15 ? Math.round((num / 100) * 15) : num)) : 2;
+            replyText = `🔉 TV Volume DOWN (-${count} steps)`;
+          } else if (num !== null && num >= 0 && num <= 100) {
+            pyCmd = "KEYCODE_VOLUME_UP";
+            count = Math.max(1, Math.round((num / 100) * 15));
+            replyText = `🔊 Boosting TV volume by ${count} steps (~${num}%)`;
+          } else {
+            replyText = "Usage: /vol up [steps] | /vol down [steps] | /vol <0-100>";
+          }
+        } else if (cmd === "/mute" || cmd === "/unmute") {
+          pyCmd = "KEYCODE_MUTE";
+          replyText = "🔇 Toggling TV mute";
+        } else if (cmd === "/home") {
+          pyCmd = "KEYCODE_HOME";
+          replyText = "🏠 Opening TV Home screen";
+        }
+
+        if (pyCmd) {
+          exec(`python3 ~/tv_cmd.py ${pyCmd} ${count}`, (err, _out, stderr) => {
+            if (err) console.error("TV Remote error:", stderr || err.message);
+          });
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText || "Usage: /tv on|off | /vol up|down | /mute | /home" });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Menu (cmd) ---
+      if (/^\/?(cmd|commands|help)$/i.test(text)) {
+        const menu = `*Simplibot Commands*
+
+*Chat & Web Search*
+• <any question> — Auto web search + Gemma 4
+• /web <query> — Force live web search
+• /local <prompt> — Pure offline chat (no web)
+• /clear — Reset conversation memory
+
+*WhatsApp Search*
+• /wa <name or keyword> — Search saved WhatsApp messages
+• Or ask naturally: "Last message from <name>"
+
+*Auto-Reply (Simplibot)*
+• /autoreply — Check current status
+• /autoreply away — Turn ON default away message
+• /autoreply away <msg> — Set custom away message & turn ON
+• /autoreply ai — Turn ON AI auto-reply for DMs
+• /autoreply off — Turn OFF auto-reply
+• /exclude <number> — Exclude a number from auto-reply
+• /unexclude <number> — Remove a number from exclusion
+• /excluded — List excluded numbers
+
+*Files, Folders & Images*
+• Send any voice note — Transcribe locally & chat with Gemma 4
+• Send any image (+ optional caption) — Extract text/details with Gemma 4
+• Send any .pdf/.txt/.csv/.md/.json — Upload to active folder
+• /folder — Show active folder & list folders
+• /folder <name> — Create or switch folder
+• /folder root — Reset upload folder to root
+• /docs — List all uploaded files
+• /doc <question> — Ask across all uploaded files
+• /doc @<folder> <question> — Ask inside one folder
+
+*Menu*
+• /translate <lang|off> — Offline voice note translation
+• /callreply <on|off> — Toggle auto-reply for incoming calls
+• /status — Phone battery, RAM & server stats
+• /addwf <description> — Create a workflow in plain English
+• /workflows — List scheduled & manual workflows
+• /run <name> — Trigger a workflow immediately
+• /pause <name> — Pause a scheduled workflow
+• /resume <name> — Resume a paused workflow
+• /delworkflow <name> — Delete a workflow
+• /reload — Reload workflows.json without restarting
+• cmd / /cmd / /help — Show this list`;
+        const sent = await sock.sendMessage(jid, { text: menu });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Folders (/folder) ---
+      if (/^\/folder\b/i.test(text)) {
+        const arg = text.replace(/^\/folder\s*/i, '').trim().replace(/[^\w\-]/g, '');
+        let replyText = '';
+        if (!arg) {
+          const folders = fs.readdirSync(DOCS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+          replyText = `Active upload folder: ${activeFolder || 'root (docs/)'}\nFolders: ${folders.length ? folders.join(', ') : '(none)'}\n\nUse /folder <name> to create/switch, or /folder root to reset.`;
+        } else if (/^root$/i.test(arg)) {
+          activeFolder = '';
+          saveState();
+          replyText = 'Switched upload folder back to root (docs/).';
+        } else {
+          const dirPath = path.join(DOCS_DIR, arg);
+          if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
+          activeFolder = arg;
+          saveState();
+          replyText = `Active folder set to: docs/${activeFolder}/\nAny file you send now will be saved here.`;
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Delete File (/deldoc) ---
+      if (/^\/deldoc\b/i.test(text)) {
+        const arg = text.replace(/^\/deldoc\s*/i, "").trim();
+        let replyText = "";
+        if (!arg) {
+          replyText = "Usage: /deldoc <file> or /deldoc <folder/file>\nRun /docs to see exact paths.";
+        } else {
+          const base = path.resolve(DOCS_DIR);
+          let target = path.resolve(DOCS_DIR, arg);
+          if (!fs.existsSync(target) && activeFolder) {
+            target = path.resolve(DOCS_DIR, activeFolder, arg);
+          }
+          if (!target.startsWith(base + path.sep) || !fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+            replyText = `File not found: ${arg}\nRun /docs to check exact file names.`;
+          } else {
+            fs.unlinkSync(target);
+            replyText = `Deleted file: ${path.relative(base, target)}`;
+          }
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Delete Folder (/delfolder) ---
+      if (/^\/delfolder\b/i.test(text)) {
+        const arg = text.replace(/^\/delfolder\s*/i, "").trim().replace(/[^\w\-]/g, "");
+        let replyText = "";
+        if (!arg) {
+          replyText = "Usage: /delfolder <folder_name>";
+        } else {
+          const target = path.join(DOCS_DIR, arg);
+          if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+            replyText = `Folder not found: ${arg}`;
+          } else {
+            fs.rmSync(target, { recursive: true, force: true });
+            if (activeFolder === arg) {
+              activeFolder = "";
+              saveState();
+            }
+            replyText = `Deleted folder: docs/${arg}/ (and all files inside).`;
+          }
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: List Files (/docs) ---
+      if (/^\/docs$/i.test(text)) {
+        const files = getAllDocFiles(DOCS_DIR).map((f) => f.rel);
+        const list = files.length
+          ? `Active folder: ${activeFolder || 'root'}\n\nUploaded files:\n- ` + files.join('\n- ')
+          : 'No files in ~/simplibot/docs yet. Send any file here to upload.';
+        const sent = await sock.sendMessage(jid, { text: list });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Exclude Numbers ---
+      if (/^\/(exclude|unexclude|include|excluded)\b/i.test(text)) {
+        const parts = text.trim().split(/\s+/);
+        const cmd = parts[0].toLowerCase();
+        const rawNum = parts.slice(1).join('').replace(/\D/g, '');
+        let replyText = '';
+
+        if (cmd === '/excluded' || (cmd === '/exclude' && !rawNum)) {
+          replyText = excludedNumbers.length
+            ? 'Excluded numbers (no auto-reply):\n- ' + excludedNumbers.join('\n- ')
+            : 'No numbers excluded yet.\nUse /exclude <mobile_no> to add one.';
+        } else if (cmd === '/exclude') {
+          if (rawNum.length < 10) {
+            replyText = 'Please enter a valid mobile number (at least 10 digits). Example: /exclude 9876543210';
+          } else if (!excludedNumbers.includes(rawNum)) {
+            excludedNumbers.push(rawNum);
+            saveState();
+            replyText = `Added ${rawNum} to auto-reply exclusion list.`;
+          } else {
+            replyText = `${rawNum} is already excluded.`;
+          }
+        } else {
+          const before = excludedNumbers.length;
+          excludedNumbers = excludedNumbers.filter((n) => !(n === rawNum || n.endsWith(rawNum) || rawNum.endsWith(n)));
+          if (excludedNumbers.length < before) {
+            saveState();
+            replyText = `Removed ${rawNum} from exclusion list.`;
+          } else {
+            replyText = `${rawNum} was not in the exclusion list.`;
+          }
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: Auto-Reply Controls ---
+      if (/^\/autoreply\b/i.test(text)) {
+        const arg = text.replace(/^\/autoreply\s*/i, '').trim();
+        let statusMsg = '';
+        if (/^off$/i.test(arg)) {
+          autoReplyMode = 'off';
+          statusMsg = 'Auto-reply turned OFF.';
+        } else if (/^ai$/i.test(arg)) {
+          autoReplyMode = 'ai';
+          statusMsg = 'AI auto-reply turned ON for incoming DMs (groups ignored).';
+        } else if (/^away\b/i.test(arg)) {
+          const custom = arg.replace(/^away\s*/i, '').trim();
+          if (custom) awayMessage = custom;
+          autoReplyMode = 'away';
+          statusMsg = 'Away auto-reply turned ON:\n' + awayMessage;
+        } else {
+          statusMsg = 'Auto-reply status: ' + autoReplyMode.toUpperCase() + '\nDefault: ' + awayMessage + '\n\nCommands:\n/autoreply away\n/autoreply away <custom msg>\n/autoreply ai\n/autoreply off';
+        }
+        saveState();
+        const sent = await sock.sendMessage(jid, { text: statusMsg });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
+      // --- Self-Chat: General AI / Web / WA / Doc Chat ---
+      if (isProcessing) {
+        const busyMsg = await sock.sendMessage(jid, { text: 'Still processing previous message, please wait...' });
+        if (busyMsg?.key?.id) sentIds.add(busyMsg.key.id);
+        continue;
+      }
+
+      isProcessing = true;
+        await sock.sendPresenceUpdate("composing", jid).catch(() => {});
+      console.log('Incoming:', text);
+      try {
+        await sock.sendPresenceUpdate('composing', jid);
+        const reply = await askOllama(text);
+        const sent = await sock.sendMessage(jid, { text: reply });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        console.log('Replied.');
+      } finally {
+        await sock.sendPresenceUpdate('paused', jid);
+        isProcessing = false;
+      }
+    }
+  });
+}
+
+start();

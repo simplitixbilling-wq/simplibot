@@ -1,0 +1,89 @@
+[
+  {
+    "name": "morning",
+    "trigger": {
+      "type": "cron",
+      "schedule": "0 8 * * *"
+    },
+    "steps": [
+      {
+        "type": "web",
+        "query": "Bengaluru weather forecast today temperature rain"
+      },
+      {
+        "type": "web",
+        "append": true,
+        "query": "top Karnataka news and India national news headlines today"
+      },
+      {
+        "type": "web",
+        "append": true,
+        "query": "latest Indian cinema movie news and India sports cricket headlines today"
+      },
+      {
+        "type": "ai",
+        "prompt": "Create a crisp morning briefing from the info below using these exact 5 headings (1-2 short bullets each):\n1. 🌤️ Bengaluru Weather\n2. 🗺️ Karnataka News\n3. 🇮🇳 India News\n4. 🎬 Movies\n5. 🏏 Sports\n\nInfo:\n{{prev}}"
+      },
+      {
+        "type": "wa",
+        "to": "self",
+        "text": "☀️ *Morning Briefing*\n\n{{prev}}"
+      }
+    ]
+  },
+  {
+    "name": "backup",
+    "trigger": {
+      "type": "command"
+    },
+    "steps": [
+      {
+        "type": "shell",
+        "command": "tar -czf ~/wa-backup.tar.gz ~/wa-claude/docs ~/wa-claude/state.json ~/wa-claude/workflows.json && ls -lh ~/wa-backup.tar.gz"
+      },
+      {
+        "type": "wa",
+        "to": "self",
+        "text": "✅ *Backup Complete*\n{{prev}}"
+      }
+    ]
+  },
+  {
+    "name": "weekday_morning_route_notification",
+    "trigger": {
+      "type": "cron",
+      "schedule": "0 10 * * 1-5"
+    },
+    "steps": [
+      {
+        "type": "web",
+        "query": "google map route from Mahaveer Orchid Bengaluru to Salarpuria Softzone Bengaluru"
+      },
+      {
+        "type": "wa",
+        "to": "self",
+        "text": "{{prev}}",
+        "message": "{{prev}}"
+      }
+    ]
+  },
+  {
+    "name": "send_google_map_route",
+    "trigger": {
+      "type": "cron",
+      "schedule": "0 18 * * 1-5"
+    },
+    "steps": [
+      {
+        "type": "web",
+        "query": "google map route from Salarpuria Softzone Bengaluru to Mahaveer Orchid Bengaluru"
+      },
+      {
+        "type": "wa",
+        "to": "self",
+        "text": "{{prev}}",
+        "message": "{{prev}}"
+      }
+    ]
+  }
+]
