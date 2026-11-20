@@ -1,38 +1,44 @@
-# Simplibot — Your Personal Offline WhatsApp AI & Smart TV Remote
+# Simplibot — Turn a Spare Android Phone into a 24/7 WhatsApp AI & Smart Home Server
 
-Turn an Android phone into a private, 24/7 WhatsApp AI assistant that runs completely offline on your device—no monthly AI subscriptions required. It chats using **Gemma 4**, transcribes voice notes, answers questions from your PDFs/notes, searches past WhatsApp messages, and controls your Android TV over Wi-Fi.
+Have an old or spare Android phone sitting in a drawer? Connect it to home Wi-Fi, plug it into a charger, and turn it into a **private, 24/7 local AI & Smart Home server**—with **zero monthly subscriptions**.
+
+Once set up on your spare phone, you simply message it from your **primary daily phone** on WhatsApp to ask AI questions, search the live web, transcribe voice notes, query your PDFs/notes, and control your Android TV.
 
 ---
 
-## 📱 Phone Requirements (Read Before Starting)
+## 📱 Spare Phone Requirements (Read Before Starting)
 
-Because the AI brain (`gemma4:e2b`) runs directly inside your phone without cloud servers, check your phone specs first:
+Because the AI model (`gemma4:e2b`) runs directly inside the spare phone’s memory without cloud servers, check your spare phone specs first:
 
 | Requirement | Minimum | Recommended |
 | :--- | :--- | :--- |
-| **Phone RAM** | **6 GB RAM** (close all background apps) | **8 GB or 12 GB RAM** (runs smoothly alongside WhatsApp) |
-| **Free Storage** | **6 GB free space** | **10 GB free space** (for AI model + voice model) |
+| **Spare Phone RAM** | **6 GB RAM** (remove/disable unused apps) | **8 GB or 12 GB RAM** (fast responses, never crashes) |
+| **Free Storage** | **6 GB free space** | **10 GB+ free space** (for AI brain + voice model + docs) |
 | **Android Version** | Android 8.0 or newer | Android 11 or newer |
-| **Internet** | Needed once during setup | Not needed for offline AI chat (Wi-Fi needed only for web search & TV control) |
+| **Connection** | Home Wi-Fi + charger | Keep plugged in & connected to home Wi-Fi 24/7 |
+| **WhatsApp Setup** | **Option A:** Linked Device to your main WhatsApp<br>**Option B:** Separate SIM/number on the spare phone | **Option A** lets you chat in your own *"Message Yourself"* chat |
 
-> **⚠️ Important for 4 GB RAM Phones:** Phones with 4 GB RAM will usually crash or freeze when loading the `gemma4:e2b` AI model. Use a phone with at least **6 GB RAM**.
+> **⚠️ Note on 4 GB RAM Phones:** Older 4 GB RAM phones usually run out of memory and crash when loading `gemma4:e2b`. Use a spare phone with at least **6 GB RAM**.
 
 ---
 
-## Step 1: Install Termux (Do NOT Use Google Play Store)
+## Step 1: Prepare the Spare Phone & Install Termux
 
-The Google Play Store version of Termux is outdated and will fail during installation.
+Do **not** install Termux from the Google Play Store (that version is outdated and broken).
 
-1. Open your phone browser and download **F-Droid** from [f-droid.org](https://f-droid.org) (install the APK and allow "Install from unknown sources" if asked).
+1. On your **spare phone**, open Chrome and download **F-Droid** from [f-droid.org](https://f-droid.org) (install the APK and allow *"Install from unknown sources"* if prompted).
 2. Open **F-Droid**, search for **Termux**, and install it.
-3. Open **Termux**—you will see a black screen with white text where you can paste commands.
-4. *(Recommended)* In Android **Settings → Apps → Termux → Battery**, set it to **Unrestricted** so Android does not stop your bot in the background.
+3. Open **Termux**—you will see a black terminal screen.
+4. **Prevent Android from sleeping the server:**
+   * Run `termux-wake-lock` inside Termux (tap **Allow** if prompted).
+   * Go to Android **Settings → Apps → Termux → Battery** and select **Unrestricted**.
+   * Go to **Settings → Wi-Fi** and ensure Wi-Fi stays on during sleep.
 
 ---
 
-## Step 2: Download Simplibot & Run the One-Click Installer
+## Step 2: Install Simplibot on the Spare Phone
 
-Copy the entire block below, paste it into Termux, and press **Enter** (wait 5–10 minutes while it installs all required tools):
+Copy and paste this entire block into Termux on your **spare phone** and press **Enter** (takes 5–10 minutes):
 
 ```bash
 pkg update -y && pkg upgrade -y
@@ -45,9 +51,9 @@ chmod +x install.sh
 
 ---
 
-## Step 3: Install the Offline AI Brain (Gemma 4)
+## Step 3: Download the Offline AI Brain (`gemma4:e2b`)
 
-Paste these commands in Termux to install Ollama and download the Gemma 4 AI model (~3 GB download):
+Paste these commands into Termux on your **spare phone** (~3 GB download):
 
 ```bash
 pkg install -y ollama
@@ -56,35 +62,35 @@ sleep 3
 ollama pull gemma4:e2b
 ```
 
-Wait until it says `success`.
+Wait until it finishes and shows `success`.
 
 ---
 
-## Step 4: Connect Your WhatsApp
+## Step 4: Link WhatsApp & Start Your Server
 
-1. Start Simplibot:
+1. Start the server in Termux:
    ```bash
    node bridge.js
    ```
-2. A **QR code** will appear on your Termux screen.
-3. Open **WhatsApp** on your phone (or secondary phone) → tap **⋮ (Menu)** → **Linked Devices** → **Link a Device** → scan the QR code.
-4. Open your **"Message Yourself"** chat in WhatsApp and send `/help` to test it!
+2. A **QR code** will appear on the spare phone screen.
+3. On your **primary daily phone**, open **WhatsApp → ⋮ (Menu) → Linked Devices → Link a Device** and scan the QR code on the spare phone.
+4. Leave the spare phone plugged in on Wi-Fi. Open **"Message Yourself"** on your primary phone and send `/help`!
 
 ---
 
-## Step 5: Optional Add-Ons
+## Step 5: Optional Add-Ons (Live Web Search & Android TV Remote)
 
-### A. Control Your Android TV / Google TV over Wi-Fi
-1. Make sure your phone and TV are connected to the **same Wi-Fi**.
-2. Run the pairing helper in Termux and type the 6-digit code shown on your TV screen:
+### A. Control Your Android TV / Google TV from Anywhere in the House
+1. Ensure both the **spare phone** and your **Android TV** are on the same home Wi-Fi.
+2. Run the pairing script in Termux and enter the 6-character code shown on your TV:
    ```bash
    python3 pair_tv.py
    cp cert.pem key.pem tv_cmd.py "$HOME/"
    ```
-3. Open `~/tv_cmd.py` (`nano ~/tv_cmd.py`) and enter your TV IP address and MAC address (found in **TV Settings → Network & Internet**).
+3. Edit `~/tv_cmd.py` (`nano ~/tv_cmd.py`) and set your TV IP address and MAC address (found under **TV Settings → Network & Internet**).
 
-### B. Enable Live Google/Web Search (`/web`)
-Get a free API key from [tavily.com](https://tavily.com) and run:
+### B. Enable Live Internet Search (`/web`)
+Get a free API key at [tavily.com](https://tavily.com) and run on the spare phone:
 ```bash
 echo 'export TAVILY_API_KEY="tvly-paste-your-key-here"' >> ~/.bashrc
 source ~/.bashrc
@@ -92,15 +98,15 @@ source ~/.bashrc
 
 ---
 
-## 💬 WhatsApp Commands You Can Send
+## 💬 Commands You Can Message from Your Daily Phone
 
-* **Any normal question** (e.g., *"Explain SIP in simple words"*) — Replies using Gemma 4 (`🤖` icon shows it is the bot)
+* **Any question** (e.g., *"Summarize the pros and cons of electric cars"*) — Replies via local Gemma 4 (`🤖` prefix)
 * `/web <question>` — Searches live internet + summarizes answer
-* `/local <question>` — Pure offline AI answer (zero internet)
-* `/wa <word>` — Searches your past saved WhatsApp messages
+* `/local <question>` — Forces pure offline AI answer
+* `/wa <word>` — Searches past saved WhatsApp messages
 * `/tv on` or `/tv off` — Turns your TV on or off
-* `/vol up 5` or `/vol down 5` — Increases or decreases TV volume
-* `/mute` or `/home` — Mutes TV or goes to TV Home screen
-* `/docs` and `/doc <question>` — Asks questions from PDF/TXT files placed inside `~/simplibot/docs`
+* `/vol up 5` or `/vol down 5` — Adjusts TV volume
+* `/mute` or `/home` — Mutes TV or opens TV Home screen
+* `/docs` and `/doc <question>` — Answers questions from PDF/TXT files stored in `~/simplibot/docs`
 * `/autoreply on` or `/autoreply off` — Auto-replies to incoming DMs while you are busy
-* `/callreply on` or `/callreply off` — Automatically declines calls with a polite "please leave a voice note" message
+* `/callreply on` or `/callreply off` — Auto-declines calls with a polite voice-note prompt
