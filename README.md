@@ -1,14 +1,25 @@
-# Simplibot — Local WhatsApp AI & Smart Home Assistant
+# Simplibot
 
-Self-hosted WhatsApp assistant running on Termux + Node.js (`@whiskeysockets/baileys`) + Ollama (`gemma4:e2b`), featuring:
-- **Natural AI Chat & Web Search**: Local Gemma 4 E2B reasoning with optional Tavily live web search and `🤖` bot reply prefixing.
-- **Explicit WhatsApp History Search**: Indexed local message search gated behind `/wa` and `/search`.
-- **Voice & Vision**: Offline voice note transcription (`whisper.cpp`) and image extraction via Gemma 4.
-- **Document RAG & Folders**: Local `.pdf`, `.txt`, `.csv`, `.md`, and `.json` storage and querying (`/folder`, `/docs`, `/doc`).
-- **Smart TV Control (`tv_cmd.py`)**: Android TV Remote v2 (`androidtvremote2`) + Wake-on-LAN integration (`/tv`, `/vol`, `/mute`, `/home`) with automatic subnet IP discovery.
-- **Automation & Auto-Reply**: Scheduled workflows (`workflows.json`), DM away/AI auto-reply with number exclusions, and call auto-reply.
+Self-hosted WhatsApp AI & Android TV assistant on Termux (`@whiskeysockets/baileys` + Ollama `gemma4:e2b` + `androidtvremote2`).
+
+## Install
+```bash
+pkg update -y && pkg install -y git
+git clone [https://github.com/simplitixbilling-wq/simplibot.git](https://github.com/simplitixbilling-wq/simplibot.git)
+cd simplibot && chmod +x install.sh && ./install.sh
+```
 
 ## Setup
-1. Install Node.js dependencies (`npm install`) and Python dependency (`pip install androidtvremote2`).
-2. Pair your Android TV once to generate `cert.pem` and `key.pem` in `$HOME`.
-3. Start Ollama (`ollama serve` with `gemma4:e2b`) and run `node bridge.js`.
+1. Start Ollama & pull model: `pkg install -y ollama && ollama serve & ollama pull gemma4:e2b`
+2. (Optional) Pair TV: `python3 pair_tv.py && cp cert.pem key.pem tv_cmd.py "$HOME/"`
+3. (Optional) Set Tavily key: `export TAVILY_API_KEY="tvly-..."`
+4. Run bot: `node bridge.js` and scan QR in WhatsApp -> Linked Devices.
+
+## Commands
+- `<any text>`: Chat with Gemma 4 (`🤖` prefix)
+- `/web <query>`: Live web search + AI
+- `/local <prompt>`: Pure offline LLM
+- `/wa <keyword>`: Search local WhatsApp history
+- `/tv on|off`, `/vol up|down [steps]`, `/mute`, `/home`: Control Android TV
+- `/docs`, `/doc <question>`: Query local files in `~/simplibot/docs`
+- `/autoreply on|off`, `/callreply on|off`: Toggle DM/call auto-reply
