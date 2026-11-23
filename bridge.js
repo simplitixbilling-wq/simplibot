@@ -13,6 +13,60 @@ try { pdfParse = require('pdf-parse'); } catch {}
 
 const ALLOWED_NUMBER = '918892265263';
 const MODEL = 'gemma4:e2b-it-q4_K_M';
+
+let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
+const CLOUD_API_URL = process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions";
+const CLOUD_API_KEY = process.env.LLM_API_KEY || "";
+const CLOUD_MODEL = process.env.LLM_MODEL || "llama-3.3-70b-versatile";
+
+async function callLLM(payload, forceLocal = false) {
+  const useCloud = !forceLocal && aiMode !== "local" && Boolean(CLOUD_API_KEY);
+  if (useCloud) {
+    try {
+      const oaiMessages = (payload.messages || []).map(m => {
+        if (Array.isArray(m.images) && m.images.length > 0) {
+          return {
+            role: m.role,
+            content: [
+              { type: "text", text: m.content || "" },
+              ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))
+            ]
+          };
+        }
+        return { role: m.role, content: m.content };
+      });
+      const body = {
+        model: CLOUD_MODEL,
+        messages: oaiMessages,
+        temperature: payload.options?.temperature ?? 0.2
+      };
+      if (payload.format === "json") body.response_format = { type: "json_object" };
+      const r = await fetch(CLOUD_API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + CLOUD_API_KEY
+        },
+        body: JSON.stringify(body)
+      });
+      if (r.ok) {
+        const d = await r.json();
+        const txt = d.choices?.[0]?.message?.content;
+        if (txt) return { ok: true, json: async () => ({ message: { content: txt } }) };
+      } else {
+        console.warn("Cloud LLM HTTP " + r.status + ", falling back to local Ollama...");
+      }
+    } catch (e) {
+      console.warn("Cloud LLM error (" + e.message + "), falling back to local Ollama...");
+    }
+  }
+  return fetch("http://127.0.0.1:11434/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+}
+
 const TAVILY_KEY = process.env.TAVILY_KEY || '';
 const STORE_PATH = './wa-store.json';
 const STATE_PATH = './state.json';
@@ -331,10 +385,7 @@ async function askOllama(prompt) {
     history.push({ role: 'user', content: userPayload });
     while (history.length > 10) history.shift();
 
-    const res = await fetch('http://127.0.0.1:11434/api/chat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const res = await callLLM({
         model: MODEL,
         think: false,
         options: { temperature: 0.2, num_ctx: 2048, use_mmap: true, use_mlock: false },
@@ -346,8 +397,7 @@ async function askOllama(prompt) {
           ...history
         ],
         stream: false
-      })
-    });
+      }, typeof forceLocal !== "undefined" ? forceLocal : false);
 
     const data = await res.json();
     const reply = (data.message?.content || data.message?.thinking || '').trim() || '(Empty response)';
@@ -442,17 +492,13 @@ async function runWorkflow(wf, sock) {
         });
         prev = await res.text();
       } else if (step.type === 'ai') {
-        const res = await fetch('http://127.0.0.1:11434/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const res = await callLLM({
             model: MODEL,
             think: false,
             options: { temperature: 0.2, num_ctx: 2048, use_mmap: true, use_mlock: false },
             messages: [{ role: 'user', content: fill(step.prompt) }],
             stream: false
-          })
-        });
+          }, typeof forceLocal !== "undefined" ? forceLocal : false);
         const data = await res.json();
         prev = (data.message?.content || data.message?.thinking || '').trim();
       } else if (step.type === 'shell') {
@@ -649,10 +695,7 @@ async function start() {
         await sock.sendPresenceUpdate("composing", jid).catch(() => {});
           try {
             await sock.sendPresenceUpdate('composing', jid);
-            const res = await fetch('http://127.0.0.1:11434/api/chat', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
+            const res = await callLLM({
                 model: MODEL,
                 think: false,
                 options: { temperature: 0.3, num_ctx: 1024, use_mmap: true, use_mlock: false },
@@ -661,8 +704,7 @@ async function start() {
                   { role: 'user', content: text }
                 ],
                 stream: false
-              })
-            });
+              }, typeof forceLocal !== "undefined" ? forceLocal : false);
             const data = await res.json();
             const reply = (data.message?.content || '').trim() || awayMessage;
             const sent = await sock.sendMessage(jid, { text: reply });
@@ -775,10 +817,7 @@ async function start() {
             const sent = await sock.sendMessage(jid, { text: '(Could not hear any speech in that voice note.)' });
             if (sent?.key?.id) sentIds.add(sent.key.id);
           } else if (translateTarget) {
-            const res = await fetch('http://127.0.0.1:11434/api/chat', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
+            const res = await callLLM({
                 model: MODEL,
                 think: false,
                 options: { temperature: 0.1, num_ctx: 2048, use_mmap: true, use_mlock: false },
@@ -787,8 +826,7 @@ async function start() {
                   { role: 'user', content: transcript }
                 ],
                 stream: false
-              })
-            });
+              }, typeof forceLocal !== "undefined" ? forceLocal : false);
             const data = await res.json();
             const translated = (data.message?.content || '').trim();
             const sent = await sock.sendMessage(jid, { text: `🎤 *Heard:* ${transcript}\n🌐 *${translateTarget}:* ${translated}` });
@@ -824,17 +862,13 @@ async function start() {
           const buf = await downloadMediaMessage(msg, 'buffer', {});
           const base64Img = buf.toString('base64');
           const prompt = text || 'Extract all visible text, numbers, dates, and key details from this image clearly.';
-          const res = await fetch('http://127.0.0.1:11434/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+          const res = await callLLM({
               model: MODEL,
               think: false,
               options: { temperature: 0.2, num_ctx: 2048, use_mmap: true, use_mlock: false },
               messages: [{ role: 'user', content: prompt, images: [base64Img] }],
               stream: false
-            })
-          });
+            }, typeof forceLocal !== "undefined" ? forceLocal : false);
           const data = await res.json();
           const reply = (data.message?.content || data.message?.thinking || '').trim() || '(Could not read image)';
           history.push({ role: 'user', content: '[Image] ' + prompt });
@@ -981,18 +1015,14 @@ Rules:
 
 User request: ${desc}`;
 
-          const res = await fetch('http://127.0.0.1:11434/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+          const res = await callLLM({
               model: MODEL,
               think: false,
               format: 'json',
               options: { temperature: 0.1, num_ctx: 2048, use_mmap: true, use_mlock: false },
               messages: [{ role: 'user', content: schemaPrompt }],
               stream: false
-            })
-          });
+            }, typeof forceLocal !== "undefined" ? forceLocal : false);
           const data = await res.json();
           const raw = (data.message?.content || '').trim();
           const wf = JSON.parse(raw);
@@ -1089,10 +1119,7 @@ User request: ${desc}`;
         await sock.sendPresenceUpdate("composing", jid).catch(() => {});
         try {
           await sock.sendPresenceUpdate('composing', jid);
-          const res = await fetch('http://127.0.0.1:11434/api/chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+          const res = await callLLM({
               model: MODEL,
               think: false,
               options: { temperature: 0.1, num_ctx: 2048, use_mmap: true, use_mlock: false },
@@ -1101,8 +1128,7 @@ User request: ${desc}`;
                 { role: 'user', content: phrase }
               ],
               stream: false
-            })
-          });
+            }, typeof forceLocal !== "undefined" ? forceLocal : false);
           const data = await res.json();
           const translated = (data.message?.content || '').trim();
           const sent = await sock.sendMessage(jid, { text: `🌐 *${targetLang}:* ${translated}` });
@@ -1208,6 +1234,21 @@ User request: ${desc}`;
         continue;
       }
 
+      
+      // --- Self-Chat: AI Brain Mode (/ai) ---
+      if (/^\/ai(?:\s+(auto|cloud|local))?$/i.test(text)) {
+        const m = text.match(/^\/ai(?:\s+(auto|cloud|local))?$/i);
+        if (m && m[1]) aiMode = m[1].toLowerCase();
+        const activeBrain = (aiMode !== "local" && CLOUD_API_KEY)
+          ? `Cloud (${CLOUD_MODEL} via ${new URL(CLOUD_API_URL).hostname}) with local Ollama fallback`
+          : `Local Offline Ollama (${MODEL})`;
+        const sent = await sock.sendMessage(jid, {
+          text: `🧠 *AI Mode:* ${aiMode.toUpperCase()}\n*Active Brain:* ${activeBrain}\n\nSwitch anytime: /ai cloud, /ai local, or /ai auto`
+        });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
       // --- Self-Chat: Menu (cmd) ---
       if (/^\/?(cmd|commands|help)$/i.test(text)) {
         const menu = `*Simplibot Commands*
@@ -1215,7 +1256,7 @@ User request: ${desc}`;
 *Chat & Web Search*
 • <any question> — Auto web search + Gemma 4
 • /web <query> — Force live web search
-• /local <prompt> — Pure offline chat (no web)
+• /local <prompt> — Pure offline chat (no web)\n• /ai [cloud|local|auto] — Switch or check AI brain
 • /clear — Reset conversation memory
 
 *WhatsApp Search*
