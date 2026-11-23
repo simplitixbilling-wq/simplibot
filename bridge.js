@@ -17,6 +17,7 @@ const MODEL = 'gemma4:e2b-it-q4_K_M';
 let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
 let customModelOverride = process.env.LLM_MODEL && process.env.LLM_MODEL !== "auto" ? process.env.LLM_MODEL : "";
 const cachedModels = {};
+let lastUsedBrain = "None yet";
 
 async function resolveProviderModel(name, apiUrl, apiKey, defaultModel) {
   if (customModelOverride) return customModelOverride;
@@ -90,7 +91,12 @@ async function callLLM(payload, forceLocal = false) {
         if (r.ok) {
           const d = await r.json();
           const txt = d.choices?.[0]?.message?.content;
-          if (txt) return { ok: true, json: async () => ({ message: { content: txt } }) };
+          if (txt) {
+            const actualModel = d.model || mdl;
+            lastUsedBrain = `${p.name} (${actualModel})`;
+            console.log("Replied via:", lastUsedBrain);
+            return { ok: true, json: async () => ({ message: { content: txt } }) };
+          }
         }
         console.warn(`${p.name} (${mdl}) failed HTTP ${r.status}, trying next fallback...`);
       } catch (e) {
@@ -98,6 +104,8 @@ async function callLLM(payload, forceLocal = false) {
       }
     }
   }
+  lastUsedBrain = `Local Ollama (${MODEL})`;
+  console.log("Replied via:", lastUsedBrain);
   return fetch("http://127.0.0.1:11434/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1282,7 +1290,7 @@ User request: ${desc}`;
           ? `${chainNames} -> Local Ollama (${MODEL})`
           : `Local Offline Ollama (${MODEL})`;
         const sent = await sock.sendMessage(jid, {
-          text: `🧠 *AI Mode:* ${aiMode.toUpperCase()}\n*Active Brain:* ${activeBrain}\n\nSwitch anytime: /ai cloud, /ai local, or /ai auto`
+          text: `🧠 *AI Mode:* ${aiMode.toUpperCase()}\n*Active Brain:* ${activeBrain}\n*Last Reply By:* ${lastUsedBrain}\n\nSwitch anytime: /ai cloud, /ai local, or /ai auto`
         });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
