@@ -354,7 +354,32 @@ function needsWebSearch(text) {
   );
 }
 
-async function searchWeb(query) {
+async function searchDuckDuckGo(query) {
+  try {
+    const res = await fetch("https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query), {
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36" }
+    });
+    const html = await res.text();
+    const parts = [];
+    const rx = /<a[^>]*class="result__a"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = rx.exec(html)) !== null && parts.length < 4) {
+      const title = m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+      const snippet = m[2].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+      if (title && snippet) parts.push(`- ${title}: ${snippet}`);
+    }
+    return parts.join("\n");
+  } catch (e) {
+    console.error("DuckDuckGo error:", e.message);
+    return "";
+  }
+}
+
+async function searchWeb(query, preferTavily = false) {
+  if (!preferTavily) {
+    const ddg = await searchDuckDuckGo(query);
+    if (ddg) return ddg;
+  }
   if (!TAVILY_KEY) return '(Tavily API key not set)';
   try {
     const res = await fetch('https://api.tavily.com/search', {
@@ -418,10 +443,11 @@ async function askOllama(prompt) {
       } else {
         return `No matching messages found in local store yet (${store.messages.length} messages indexed).`;
       }
-    } else if ((aiMode === "local" || getCloudChain().length === 0 || /^\/web\b/i.test(prompt)) && needsWebSearch(prompt)) {
+    } else if (needsWebSearch(prompt)) {
       const searchQuery = buildSearchQuery(prompt);
-      console.log('Searching Tavily for:', searchQuery);
-      const snippets = await searchWeb(searchQuery);
+      const isExplicitWeb = /^\/web\b/i.test(prompt.trim());
+      console.log(isExplicitWeb ? "Searching Tavily for:" : "Searching DuckDuckGo for:", searchQuery);
+      const snippets = await searchWeb(searchQuery, isExplicitWeb);
       if (snippets) {
         userPayload =
           `User Question: ${cleanPrompt}\n\n` +
