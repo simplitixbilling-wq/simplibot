@@ -27,7 +27,7 @@ async function getCloudModel() {
       if (r.ok) {
       const d = await r.json();
       const ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id));
-      const prefs = [/gpt-oss-120b/i, /qwen.*27b|qwen.*32b|qwen.*72b/i, /llama-3\.3-70b|llama-3\.1-70b/i, /gemini-2\.5-flash|gemini-2\.0-flash/i, /deepseek/i, /120b|70b|32b|27b|20b/i];
+      const prefs = [/qwen.*27b|qwen.*32b|qwen.*72b/i, /gpt-oss-120b/i, /llama-3\.3-70b|llama-3\.1-70b/i, /gemini-2\.5-flash|gemini-2\.0-flash/i, /gpt-oss-20b/i, /deepseek/i, /120b|70b|32b|27b|20b/i];
       for (const rx of prefs) {
         const hit = ids.find(id => rx.test(id));
         if (hit) { resolvedCloudModel = hit; break; }
@@ -1271,6 +1271,24 @@ User request: ${desc}`;
         continue;
       }
 
+      
+      // --- Self-Chat: Switch Cloud Model (/model) ---
+      if (/^\/model(?:\s+(.+))?$/i.test(text)) {
+        const m = text.match(/^\/model(?:\s+(.+))?$/i);
+        const arg = m && m[1] ? m[1].trim() : "";
+        if (arg) {
+          resolvedCloudModel = arg === "auto" ? "" : arg;
+          if (!resolvedCloudModel) await getCloudModel();
+        } else if (!resolvedCloudModel && CLOUD_API_KEY) {
+          await getCloudModel();
+        }
+        const sent = await sock.sendMessage(jid, {
+          text: `🤖 *Cloud Model:* ${resolvedCloudModel || "(not configured)"}\n*Local Fallback:* ${MODEL}\n\nSwitch anytime: /model qwen/qwen3.8-27b, /model openai/gpt-oss-120b, or /model auto`
+        });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
       // --- Self-Chat: Menu (cmd) ---
       if (/^\/?(cmd|commands|help)$/i.test(text)) {
         const menu = `*Simplibot Commands*
@@ -1278,7 +1296,7 @@ User request: ${desc}`;
 *Chat & Web Search*
 • <any question> — Auto web search + Gemma 4
 • /web <query> — Force live web search
-• /local <prompt> — Pure offline chat (no web)\n• /ai [cloud|local|auto] — Switch or check AI brain
+• /local <prompt> — Pure offline chat (no web)\n• /ai [cloud|local|auto] — Switch or check AI brain\n• /model [name|auto] — View or switch cloud model (e.g. qwen/qwen3.8-27b)
 • /clear — Reset conversation memory
 
 *WhatsApp Search*
