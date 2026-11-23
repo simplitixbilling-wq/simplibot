@@ -17,7 +17,29 @@ const MODEL = 'gemma4:e2b-it-q4_K_M';
 let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
 const CLOUD_API_URL = process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions";
 const CLOUD_API_KEY = process.env.LLM_API_KEY || "";
-const CLOUD_MODEL = process.env.LLM_MODEL || "llama-3.3-70b-versatile";
+let resolvedCloudModel = process.env.LLM_MODEL && process.env.LLM_MODEL !== "auto" ? process.env.LLM_MODEL : "";
+async function getCloudModel() {
+  if (resolvedCloudModel) return resolvedCloudModel;
+  try {
+    const modelsUrl = CLOUD_API_URL.replace(/\/chat\/completions\/?$/, "/models");
+    const r = await fetch(modelsUrl, { headers: { "Authorization": "Bearer " + CLOUD_API_KEY } });
+    if (!body.model) throw new Error("No cloud chat model found");
+      if (r.ok) {
+      const d = await r.json();
+      const ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id));
+      const prefs = [/gpt-oss-120b/i, /qwen.*27b|qwen.*32b|qwen.*72b/i, /llama-3\.3-70b|llama-3\.1-70b/i, /gemini-2\.5-flash|gemini-2\.0-flash/i, /deepseek/i, /120b|70b|32b|27b|20b/i];
+      for (const rx of prefs) {
+        const hit = ids.find(id => rx.test(id));
+        if (hit) { resolvedCloudModel = hit; break; }
+      }
+      if (!resolvedCloudModel && ids.length) resolvedCloudModel = ids[0];
+      if (resolvedCloudModel) console.log("Auto-selected cloud model:", resolvedCloudModel);
+    }
+  } catch (e) {
+    console.warn("Cloud model discovery failed:", e.message);
+  }
+  return resolvedCloudModel;
+}
 
 async function callLLM(payload, forceLocal = false) {
   const useCloud = !forceLocal && aiMode !== "local" && Boolean(CLOUD_API_KEY);
@@ -36,7 +58,7 @@ async function callLLM(payload, forceLocal = false) {
         return { role: m.role, content: m.content };
       });
       const body = {
-        model: CLOUD_MODEL,
+        model: await getCloudModel(),
         messages: oaiMessages,
         temperature: payload.options?.temperature ?? 0.2
       };
@@ -1240,7 +1262,7 @@ User request: ${desc}`;
         const m = text.match(/^\/ai(?:\s+(auto|cloud|local))?$/i);
         if (m && m[1]) aiMode = m[1].toLowerCase();
         const activeBrain = (aiMode !== "local" && CLOUD_API_KEY)
-          ? `Cloud (${CLOUD_MODEL} via ${new URL(CLOUD_API_URL).hostname}) with local Ollama fallback`
+          ? `Cloud (${resolvedCloudModel || "auto-detect on first message"} via ${new URL(CLOUD_API_URL).hostname}) with local Ollama fallback`
           : `Local Offline Ollama (${MODEL})`;
         const sent = await sock.sendMessage(jid, {
           text: `🧠 *AI Mode:* ${aiMode.toUpperCase()}\n*Active Brain:* ${activeBrain}\n\nSwitch anytime: /ai cloud, /ai local, or /ai auto`
