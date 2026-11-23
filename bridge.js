@@ -104,7 +104,6 @@ async function callLLM(payload, forceLocal = false) {
     body: JSON.stringify(payload)
   });
 }
-}
 
 const TAVILY_KEY = process.env.TAVILY_KEY || '';
 const STORE_PATH = './wa-store.json';
@@ -1294,12 +1293,10 @@ User request: ${desc}`;
       if (/^\/model(?:\s+(.+))?$/i.test(text)) {
         const m = text.match(/^\/model(?:\s+(.+))?$/i);
         const arg = m && m[1] ? m[1].trim() : "";
-        if (arg) {
-          customModelOverride = arg === "auto" ? "" : arg;
-          
-        } else 
+        if (arg) customModelOverride = arg === "auto" ? "" : arg;
+        const activeModels = customModelOverride || Object.values(cachedModels).join(", ") || "auto (Groq -> OpenRouter)";
         const sent = await sock.sendMessage(jid, {
-          text: `🤖 *Cloud Model:* ${customModelOverride || Object.values(cachedModels).join(", ") || "auto (Groq -> OpenRouter)"}\n*Local Fallback:* ${MODEL}\n\nSwitch anytime: /model qwen/qwen3.8-27b, /model openai/gpt-oss-120b, or /model auto`
+          text: `🤖 *Cloud Model:* ${activeModels}\n*Local Fallback:* ${MODEL}\n\nSwitch anytime: /model qwen/qwen3.8-27b, /model openai/gpt-oss-120b, or /model auto`
         });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
