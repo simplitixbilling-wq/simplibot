@@ -15,71 +15,87 @@ const ALLOWED_NUMBER = '918892265263';
 const MODEL = 'gemma4:e2b-it-q4_K_M';
 
 let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
-const CLOUD_API_URL = process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions";
-const CLOUD_API_KEY = process.env.LLM_API_KEY || "";
-let resolvedCloudModel = process.env.LLM_MODEL && process.env.LLM_MODEL !== "auto" ? process.env.LLM_MODEL : "";
-async function getCloudModel() {
-  if (resolvedCloudModel) return resolvedCloudModel;
+let customModelOverride = process.env.LLM_MODEL && process.env.LLM_MODEL !== "auto" ? process.env.LLM_MODEL : "";
+const cachedModels = {};
+
+async function resolveProviderModel(name, apiUrl, apiKey, defaultModel) {
+  if (customModelOverride) return customModelOverride;
+  if (defaultModel) return defaultModel;
+  if (cachedModels[name]) return cachedModels[name];
   try {
-    const modelsUrl = CLOUD_API_URL.replace(/\/chat\/completions\/?$/, "/models");
-    const r = await fetch(modelsUrl, { headers: { "Authorization": "Bearer " + CLOUD_API_KEY } });
-    if (!body.model) throw new Error("No cloud chat model found");
-      if (r.ok) {
+    const modelsUrl = apiUrl.replace(/\/chat\/completions\/?$/, "/models");
+    const r = await fetch(modelsUrl, { headers: { "Authorization": "Bearer " + apiKey } });
+    if (r.ok) {
       const d = await r.json();
-      let ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id)); if (CLOUD_API_URL.includes("openrouter.ai")) { const freeIds = ids.filter(id => id.endsWith(":free") || id === "openrouter/free"); if (freeIds.length) ids = freeIds; }
+      let ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id));
+      if (apiUrl.includes("openrouter.ai")) {
+        const freeIds = ids.filter(id => id.endsWith(":free") || id === "openrouter/free");
+        if (freeIds.length) ids = freeIds;
+      }
       const prefs = [/qwen.*27b|qwen.*32b|qwen.*72b/i, /gpt-oss-120b/i, /llama-3\.3-70b|llama-3\.1-70b/i, /gemini-2\.5-flash|gemini-2\.0-flash/i, /gpt-oss-20b/i, /deepseek/i, /120b|70b|32b|27b|20b/i];
       for (const rx of prefs) {
         const hit = ids.find(id => rx.test(id));
-        if (hit) { resolvedCloudModel = hit; break; }
+        if (hit) { cachedModels[name] = hit; break; }
       }
-      if (!resolvedCloudModel && ids.length) resolvedCloudModel = ids[0];
-      if (resolvedCloudModel) console.log("Auto-selected cloud model:", resolvedCloudModel);
+      if (!cachedModels[name] && ids.length) cachedModels[name] = ids[0];
+      if (cachedModels[name]) console.log(`Auto-selected ${name} model:`, cachedModels[name]);
     }
   } catch (e) {
-    console.warn("Cloud model discovery failed:", e.message);
+    console.warn(`${name} model discovery failed:`, e.message);
   }
-  return resolvedCloudModel;
+  return cachedModels[name] || "";
+}
+
+function getCloudChain() {
+  const chain = [];
+  if (process.env.GROQ_API_KEY) {
+    chain.push({ name: "Groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env.GROQ_API_KEY, defaultModel: "" });
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    chain.push({ name: "OpenRouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, defaultModel: "openrouter/free" });
+  }
+  if (process.env.LLM_API_KEY) {
+    chain.push({ name: "CustomCloud", url: process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions", key: process.env.LLM_API_KEY, defaultModel: "" });
+  }
+  return chain;
 }
 
 async function callLLM(payload, forceLocal = false) {
-  const useCloud = !forceLocal && aiMode !== "local" && Boolean(CLOUD_API_KEY);
-  if (useCloud) {
-    try {
-      const oaiMessages = (payload.messages || []).map(m => {
-        if (Array.isArray(m.images) && m.images.length > 0) {
-          return {
-            role: m.role,
-            content: [
-              { type: "text", text: m.content || "" },
-              ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))
-            ]
-          };
-        }
-        return { role: m.role, content: m.content };
-      });
-      const body = {
-        model: await getCloudModel(),
-        messages: oaiMessages,
-        temperature: payload.options?.temperature ?? 0.2
-      };
-      if (payload.format === "json") body.response_format = { type: "json_object" };
-      const r = await fetch(CLOUD_API_URL, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + CLOUD_API_KEY
-        },
-        body: JSON.stringify(body)
-      });
-      if (r.ok) {
-        const d = await r.json();
-        const txt = d.choices?.[0]?.message?.content;
-        if (txt) return { ok: true, json: async () => ({ message: { content: txt } }) };
-      } else {
-        console.warn("Cloud LLM HTTP " + r.status + ", falling back to local Ollama...");
+  const chain = getCloudChain();
+  if (!forceLocal && aiMode !== "local" && chain.length > 0) {
+    const oaiMessages = (payload.messages || []).map(m => {
+      if (Array.isArray(m.images) && m.images.length > 0) {
+        return {
+          role: m.role,
+          content: [
+            { type: "text", text: m.content || "" },
+            ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))
+          ]
+        };
       }
-    } catch (e) {
-      console.warn("Cloud LLM error (" + e.message + "), falling back to local Ollama...");
+      return { role: m.role, content: m.content };
+    });
+
+    for (const p of chain) {
+      try {
+        const mdl = await resolveProviderModel(p.name, p.url, p.key, p.defaultModel);
+        if (!mdl) continue;
+        const body = { model: mdl, messages: oaiMessages, temperature: payload.options?.temperature ?? 0.2 };
+        if (payload.format === "json") body.response_format = { type: "json_object" };
+        const r = await fetch(p.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + p.key },
+          body: JSON.stringify(body)
+        });
+        if (r.ok) {
+          const d = await r.json();
+          const txt = d.choices?.[0]?.message?.content;
+          if (txt) return { ok: true, json: async () => ({ message: { content: txt } }) };
+        }
+        console.warn(`${p.name} (${mdl}) failed HTTP ${r.status}, trying next fallback...`);
+      } catch (e) {
+        console.warn(`${p.name} error (${e.message}), trying next fallback...`);
+      }
     }
   }
   return fetch("http://127.0.0.1:11434/api/chat", {
@@ -87,6 +103,7 @@ async function callLLM(payload, forceLocal = false) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload)
   });
+}
 }
 
 const TAVILY_KEY = process.env.TAVILY_KEY || '';
@@ -1261,8 +1278,9 @@ User request: ${desc}`;
       if (/^\/ai(?:\s+(auto|cloud|local))?$/i.test(text)) {
         const m = text.match(/^\/ai(?:\s+(auto|cloud|local))?$/i);
         if (m && m[1]) aiMode = m[1].toLowerCase();
-        const activeBrain = (aiMode !== "local" && CLOUD_API_KEY)
-          ? `Cloud (${resolvedCloudModel || "auto-detect on first message"} via ${new URL(CLOUD_API_URL).hostname}) with local Ollama fallback`
+        const chainNames = getCloudChain().map(c => c.name).join(" -> ");
+        const activeBrain = (aiMode !== "local" && chainNames)
+          ? `${chainNames} -> Local Ollama (${MODEL})`
           : `Local Offline Ollama (${MODEL})`;
         const sent = await sock.sendMessage(jid, {
           text: `🧠 *AI Mode:* ${aiMode.toUpperCase()}\n*Active Brain:* ${activeBrain}\n\nSwitch anytime: /ai cloud, /ai local, or /ai auto`
@@ -1277,13 +1295,11 @@ User request: ${desc}`;
         const m = text.match(/^\/model(?:\s+(.+))?$/i);
         const arg = m && m[1] ? m[1].trim() : "";
         if (arg) {
-          resolvedCloudModel = arg === "auto" ? "" : arg;
-          if (!resolvedCloudModel) await getCloudModel();
-        } else if (!resolvedCloudModel && CLOUD_API_KEY) {
-          await getCloudModel();
-        }
+          customModelOverride = arg === "auto" ? "" : arg;
+          
+        } else 
         const sent = await sock.sendMessage(jid, {
-          text: `🤖 *Cloud Model:* ${resolvedCloudModel || "(not configured)"}\n*Local Fallback:* ${MODEL}\n\nSwitch anytime: /model qwen/qwen3.8-27b, /model openai/gpt-oss-120b, or /model auto`
+          text: `🤖 *Cloud Model:* ${customModelOverride || Object.values(cachedModels).join(", ") || "auto (Groq -> OpenRouter)"}\n*Local Fallback:* ${MODEL}\n\nSwitch anytime: /model qwen/qwen3.8-27b, /model openai/gpt-oss-120b, or /model auto`
         });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
