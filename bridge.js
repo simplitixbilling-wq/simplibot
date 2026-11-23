@@ -15,7 +15,7 @@ const ALLOWED_NUMBER = '918892265263';
 const MODEL = 'gemma4:e2b-it-q4_K_M';
 
 let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
-let customModelOverride = process.env.LLM_MODEL && process.env.LLM_MODEL !== "auto" ? process.env.LLM_MODEL : "";
+let customModelOverride = "";
 const cachedModels = {};
 let lastUsedBrain = "None yet";
 
@@ -54,6 +54,9 @@ function getCloudChain() {
   }
   if (process.env.OPENROUTER_API_KEY) {
     chain.push({ name: "OpenRouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, defaultModel: "openrouter/free" });
+  }
+  if (process.env.NVIDIA_API_KEY) {
+    chain.push({ name: "NVIDIA", url: "https://integrate.api.nvidia.com/v1/chat/completions", key: process.env.NVIDIA_API_KEY, defaultModel: "" });
   }
   if (process.env.LLM_API_KEY) {
     chain.push({ name: "CustomCloud", url: process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions", key: process.env.LLM_API_KEY, defaultModel: "" });
@@ -415,7 +418,7 @@ async function askOllama(prompt) {
       } else {
         return `No matching messages found in local store yet (${store.messages.length} messages indexed).`;
       }
-    } else if (needsWebSearch(prompt)) {
+    } else if ((aiMode === "local" || getCloudChain().length === 0 || /^\/web\b/i.test(prompt)) && needsWebSearch(prompt)) {
       const searchQuery = buildSearchQuery(prompt);
       console.log('Searching Tavily for:', searchQuery);
       const snippets = await searchWeb(searchQuery);
