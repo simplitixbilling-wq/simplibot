@@ -26,7 +26,7 @@ async function getCloudModel() {
     if (!body.model) throw new Error("No cloud chat model found");
       if (r.ok) {
       const d = await r.json();
-      const ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id));
+      let ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id)); if (CLOUD_API_URL.includes("openrouter.ai")) { const freeIds = ids.filter(id => id.endsWith(":free") || id === "openrouter/free"); if (freeIds.length) ids = freeIds; }
       const prefs = [/qwen.*27b|qwen.*32b|qwen.*72b/i, /gpt-oss-120b/i, /llama-3\.3-70b|llama-3\.1-70b/i, /gemini-2\.5-flash|gemini-2\.0-flash/i, /gpt-oss-20b/i, /deepseek/i, /120b|70b|32b|27b|20b/i];
       for (const rx of prefs) {
         const hit = ids.find(id => rx.test(id));
