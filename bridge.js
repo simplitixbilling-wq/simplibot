@@ -805,8 +805,6 @@ async function start() {
             { num: '3', cmd: '/run backup', label: 'Run backup now' },
             { num: '4', cmd: '/run <name>', label: 'Run any custom workflow' },
             { num: '5', cmd: '/addwf', label: 'Create workflow in plain English' },
-      `• /map <place> — Google Maps pin link\n` +
-      `• /route <from> to <to> — Google Maps directions link\n` +
             { num: '6', cmd: '/pause <name>', label: 'Pause a scheduled workflow' },
             { num: '7', cmd: '/resume <name>', label: 'Resume a paused workflow' },
             { num: '8', cmd: '/delworkflow <name>', label: 'Delete a workflow' },
@@ -836,17 +834,24 @@ async function start() {
           ]
         },
         {
-          heading: '🖥️ *System, Vision & Help*',
+          heading: '📍 *Maps, TV & Controls*',
           items: [
-            { num: '17', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
-            { num: '18', cmd: '/vision', label: 'Analyze attached image with Gemma 4' },
-            { num: '19', cmd: '/callreply <on|off>', label: 'Toggle incoming call auto-reject & reply' },
-            { num: '20', cmd: '/autoreply <away|ai|off>', label: 'Toggle DM away or AI auto-reply' },
-            { num: '21', cmd: '/exclude <number>', label: 'Exclude contact from auto-reply' },
-            { num: '22', cmd: '/ai <auto|cloud|local>', label: 'Switch AI mode or check active brain' },
-            { num: '23', cmd: '/web <query>', label: 'Search live web via Tavily' },
-            { num: '24', cmd: '/map <place>', label: 'Get Google Maps link & route info' },
-            { num: '25', cmd: '/cmd', label: 'Show full command list' }
+            { num: '17', cmd: '/loc', label: 'Share current GPS location' },
+            { num: '18', cmd: '/map <place>', label: 'Get Google Maps pin link' },
+            { num: '19', cmd: '/route <from> to <to>', label: 'Get Google Maps directions link' },
+            { num: '20', cmd: '/tv', label: 'Control Android TV remote' },
+            { num: '21', cmd: '/callreply <on|off>', label: 'Toggle incoming call auto-reject & reply' },
+            { num: '22', cmd: '/autoreply <away|ai|off>', label: 'Toggle DM away or AI auto-reply' },
+            { num: '23', cmd: '/exclude <number>', label: 'Exclude contact from auto-reply' }
+          ]
+        },
+        {
+          heading: '🖥️ *System, AI & Help*',
+          items: [
+            { num: '24', cmd: '/ai <auto|cloud|local>', label: 'Switch AI mode or check active brain' },
+            { num: '25', cmd: '/web <query>', label: 'Search live web via Tavily' },
+            { num: '26', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
+            { num: '27', cmd: '/cmd', label: 'Show full command list' }
           ]
         }
       ];
@@ -866,7 +871,7 @@ async function start() {
         }).join('\n\n');
 
         const sent = await sock.sendMessage(jid, {
-          text: `👋 *Simplibot Menu*\nReply with a number (1-19):\n\n${body}`
+          text: `👋 *Simplibot Menu*\nReply with a number (1-27):\n\n${body}`
         });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
@@ -1349,19 +1354,23 @@ User request: ${desc}`;
       if (/^\/?(cmd|commands|help)$/i.test(text)) {
         const menu = `*Simplibot Commands*
 
-*Chat & Web Search*
-• <any question> — Auto web search + Gemma 4
-• /web <query> — Force live web search
-• /local <prompt> — Pure offline chat (no web)\n• /ai [cloud|local|auto] — Switch or check AI brain\n• /model [name|auto] — View or switch cloud model (e.g. qwen/qwen3.8-27b)
+*Chat, AI & Web Search*
+• <any question> — Smart chat + free DuckDuckGo live web search
+• /web <query> — Deep live web search via Tavily
+• /local <prompt> — Pure offline chat (Gemma 4, no web)
+• /ai [auto|cloud|local] — Switch or check active AI brain
+• /model [name|auto] — View or switch cloud model (e.g. qwen/qwen3.8-27b)
 • /clear — Reset conversation memory
+• /history — Show recent persistent chat memory
 
 *WhatsApp Search*
 • /wa <name or keyword> — Search saved WhatsApp messages
 • Or ask naturally: "Last message from <name>"
 
-*Auto-Reply (Simplibot)*
-• /autoreply — Check current status
-• /autoreply away — Turn ON default away message
+*Auto-Reply & Call Control*
+• /callreply <on|off> — Toggle auto-reject & reply on incoming calls
+• /autoreply — Check current auto-reply status
+• /autoreply away — Turn ON default away message (DMs only)
 • /autoreply away <msg> — Set custom away message & turn ON
 • /autoreply ai — Turn ON AI auto-reply for DMs
 • /autoreply off — Turn OFF auto-reply
@@ -1369,20 +1378,30 @@ User request: ${desc}`;
 • /unexclude <number> — Remove a number from exclusion
 • /excluded — List excluded numbers
 
-*Files, Folders & Images*
-• Send any voice note — Transcribe locally & chat with Gemma 4
-• Send any image (+ optional caption) — Extract text/details with Gemma 4
+*Maps, Location & TV Remote*
+• /loc — Get current device GPS location
+• /map <place> — Google Maps pin link
+• /route <from> to <to> — Google Maps directions link
+• /tv — Android TV remote controls
+• /vol <0-100> | /mute | /unmute | /home — TV volume & navigation
+
+*Files, Folders, Voice & Images*
+• Send any voice note — Transcribe locally & chat
+• Send any image (+ optional caption) — Extract text/details with Vision
 • Send any .pdf/.txt/.csv/.md/.json — Upload to active folder
 • /folder — Show active folder & list folders
 • /folder <name> — Create or switch folder
 • /folder root — Reset upload folder to root
+• /delfolder <name> — Delete a folder
 • /docs — List all uploaded files
+• /deldoc <name> — Delete a stored file
 • /doc <question> — Ask across all uploaded files
 • /doc @<folder> <question> — Ask inside one folder
 
-*Menu*
+*Workflows, Translation & System*
+• hi — Open interactive numbered menu (1-27)
+• /tr <lang> <text> — Offline text translation
 • /translate <lang|off> — Offline voice note translation
-• /callreply <on|off> — Toggle auto-reply for incoming calls
 • /status — Phone battery, RAM & server stats
 • /addwf <description> — Create a workflow in plain English
 • /workflows — List scheduled & manual workflows
@@ -1391,7 +1410,7 @@ User request: ${desc}`;
 • /resume <name> — Resume a paused workflow
 • /delworkflow <name> — Delete a workflow
 • /reload — Reload workflows.json without restarting
-• cmd / /cmd / /help — Show this list`;
+• hi / cmd / /cmd / /help — Show menus`;
         const sent = await sock.sendMessage(jid, { text: menu });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
