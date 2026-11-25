@@ -840,7 +840,13 @@ async function start() {
           items: [
             { num: '17', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
             { num: '18', cmd: '/vision', label: 'Analyze attached image with Gemma 4' },
-            { num: '19', cmd: '/cmd', label: 'Show full command list' }
+            { num: '19', cmd: '/callreply <on|off>', label: 'Toggle incoming call auto-reject & reply' },
+            { num: '20', cmd: '/autoreply <away|ai|off>', label: 'Toggle DM away or AI auto-reply' },
+            { num: '21', cmd: '/exclude <number>', label: 'Exclude contact from auto-reply' },
+            { num: '22', cmd: '/ai <auto|cloud|local>', label: 'Switch AI mode or check active brain' },
+            { num: '23', cmd: '/web <query>', label: 'Search live web via Tavily' },
+            { num: '24', cmd: '/map <place>', label: 'Get Google Maps link & route info' },
+            { num: '25', cmd: '/cmd', label: 'Show full command list' }
           ]
         }
       ];
