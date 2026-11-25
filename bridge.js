@@ -861,18 +861,19 @@ async function start() {
         for (const item of sec.items) quickMenu[item.num] = item;
       }
 
-      if (/^hi$/i.test(text.trim())) {
-        menuActive = true;
+      const buildMenuText = (header = '👋 *Simplibot Menu*') => {
         const body = menuSections.map((sec) => {
           const rows = sec.items
             .map((i) => `  *${i.num}.* ${i.cmd} — ${i.label}`)
             .join('\n');
           return `${sec.heading}\n${rows}`;
         }).join('\n\n');
+        return `${header}\nReply with a number (1-${Object.keys(quickMenu).length}):\n\n${body}`;
+      };
 
-        const sent = await sock.sendMessage(jid, {
-          text: `👋 *Simplibot Menu*\nReply with a number (1-27):\n\n${body}`
-        });
+      if (/^hi$/i.test(text.trim())) {
+        menuActive = true;
+        const sent = await sock.sendMessage(jid, { text: buildMenuText('👋 *Simplibot Menu*') });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
       }
@@ -1351,67 +1352,9 @@ User request: ${desc}`;
       }
 
       // --- Self-Chat: Menu (cmd) ---
-      if (/^\/?(cmd|commands|help)$/i.test(text)) {
-        const menu = `*Simplibot Commands*
-
-*Chat, AI & Web Search*
-• <any question> — Smart chat + free DuckDuckGo live web search
-• /web <query> — Deep live web search via Tavily
-• /local <prompt> — Pure offline chat (Gemma 4, no web)
-• /ai [auto|cloud|local] — Switch or check active AI brain
-• /model [name|auto] — View or switch cloud model (e.g. qwen/qwen3.8-27b)
-• /clear — Reset conversation memory
-• /history — Show recent persistent chat memory
-
-*WhatsApp Search*
-• /wa <name or keyword> — Search saved WhatsApp messages
-• Or ask naturally: "Last message from <name>"
-
-*Auto-Reply & Call Control*
-• /callreply <on|off> — Toggle auto-reject & reply on incoming calls
-• /autoreply — Check current auto-reply status
-• /autoreply away — Turn ON default away message (DMs only)
-• /autoreply away <msg> — Set custom away message & turn ON
-• /autoreply ai — Turn ON AI auto-reply for DMs
-• /autoreply off — Turn OFF auto-reply
-• /exclude <number> — Exclude a number from auto-reply
-• /unexclude <number> — Remove a number from exclusion
-• /excluded — List excluded numbers
-
-*Maps, Location & TV Remote*
-• /loc — Get current device GPS location
-• /map <place> — Google Maps pin link
-• /route <from> to <to> — Google Maps directions link
-• /tv — Android TV remote controls
-• /vol <0-100> | /mute | /unmute | /home — TV volume & navigation
-
-*Files, Folders, Voice & Images*
-• Send any voice note — Transcribe locally & chat
-• Send any image (+ optional caption) — Extract text/details with Vision
-• Send any .pdf/.txt/.csv/.md/.json — Upload to active folder
-• /folder — Show active folder & list folders
-• /folder <name> — Create or switch folder
-• /folder root — Reset upload folder to root
-• /delfolder <name> — Delete a folder
-• /docs — List all uploaded files
-• /deldoc <name> — Delete a stored file
-• /doc <question> — Ask across all uploaded files
-• /doc @<folder> <question> — Ask inside one folder
-
-*Workflows, Translation & System*
-• hi — Open interactive numbered menu (1-27)
-• /tr <lang> <text> — Offline text translation
-• /translate <lang|off> — Offline voice note translation
-• /status — Phone battery, RAM & server stats
-• /addwf <description> — Create a workflow in plain English
-• /workflows — List scheduled & manual workflows
-• /run <name> — Trigger a workflow immediately
-• /pause <name> — Pause a scheduled workflow
-• /resume <name> — Resume a paused workflow
-• /delworkflow <name> — Delete a workflow
-• /reload — Reload workflows.json without restarting
-• hi / cmd / /cmd / /help — Show menus`;
-        const sent = await sock.sendMessage(jid, { text: menu });
+      if (/^\/?(cmd|commands|help)$/i.test(text.trim())) {
+        menuActive = true;
+        const sent = await sock.sendMessage(jid, { text: buildMenuText('📋 *Simplibot Commands*') });
         if (sent?.key?.id) sentIds.add(sent.key.id);
         continue;
       }
