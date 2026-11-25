@@ -488,7 +488,7 @@ async function askOllama(prompt) {
 const WHISPER_BIN = path.join(process.env.HOME, 'whisper.cpp/build/bin/whisper-cli');
 const WHISPER_MODEL = path.join(process.env.HOME, 'whisper.cpp/models/ggml-tiny.bin');
 let lowBatteryAlertSent = false;
-let callReplyEnabled = true;
+let callReplyEnabled = false;
 let menuActive = false;
 let translateTarget = '';
 
