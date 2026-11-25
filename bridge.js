@@ -13,6 +13,33 @@ try { pdfParse = require('pdf-parse'); } catch {}
 
 const ALLOWED_NUMBER = '918892265263';
 const MODEL = 'gemma4:e2b-it-q4_K_M';
+const NTFY_TOPIC = 'Simplibot';
+let notifyEnabled = true;
+
+async function pushNtfy(title, body, priority = 'high', tags = 'robot') {
+  if (!notifyEnabled || !NTFY_TOPIC) return;
+  try {
+    const mdStrip = new RegExp('[*_~\x60]', 'g');
+    const cleanBody = String(body || '')
+      .replace(mdStrip, '')
+      .replace(/\n{2,}/g, '\n')
+      .trim();
+    if (!cleanBody) return;
+    const preview = cleanBody.length > 280 ? cleanBody.slice(0, 277) + '...' : cleanBody;
+    await fetch('https://ntfy.sh/' + encodeURIComponent(NTFY_TOPIC), {
+      method: 'POST',
+      headers: {
+        'Title': title,
+        'Priority': priority,
+        'Tags': tags,
+        'Click': 'https://wa.me/' + ALLOWED_NUMBER
+      },
+      body: preview
+    });
+  } catch (e) {
+    console.error('ntfy push error:', e.message);
+  }
+}
 
 let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
 let customModelOverride = "";
@@ -632,6 +659,21 @@ async function start() {
     printQRInTerminal: false
   });
 
+  const origSendMessage = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (jid, content, options) => {
+    const res = await origSendMessage(jid, content, options);
+    try {
+      const targetNum = String(jid || '').split('@')[0].split(':')[0];
+      if (notifyEnabled && targetNum === ALLOWED_NUMBER && content) {
+        const msgText = content.text || content.caption || (content.document ? ('File: ' + (content.fileName || 'Document')) : '');
+        if (msgText && !/^(Still processing previous message|Thinking\.\.\.|⏳)/i.test(msgText.trim())) {
+          pushNtfy('Simplibot Reply', msgText, 'high', 'robot');
+        }
+      }
+    } catch (e) {}
+    return res;
+  };
+
   sock.ev.on('creds.update', saveCreds);
 
   sock.ev.on('contacts.upsert', (contacts) => {
@@ -856,7 +898,8 @@ async function start() {
             { num: '29', cmd: '/local <prompt>', label: 'Force pure offline Gemma 4 chat (no web)' },
             { num: '30', cmd: '/web <query>', label: 'Deep live web search via Tavily' },
             { num: '31', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
-            { num: '32', cmd: '/cmd', label: 'Show full command list (hi / /help)' }
+            { num: '32', cmd: '/notify <on|off|test>', label: 'Push notifications to OnePlus N6x (ntfy)' },
+            { num: '33', cmd: '/cmd', label: 'Show full command list (hi / /help)' }
           ]
         }
       ];
@@ -1260,6 +1303,33 @@ User request: ${desc}`;
         }
         return;
       }
+      // --- Self-Chat: OnePlus Push Notification Toggle (/notify) ---
+      if (/^\/notify\b/i.test(text)) {
+        const arg = text.replace(/^\/notify\s*/i, '').trim();
+        let replyText = '';
+        if (!arg) {
+          replyText = '🔔 Mobile push notifications (ntfy topic: *' + NTFY_TOPIC + '*) are currently *' + (notifyEnabled ? 'ON ✅' : 'OFF ❌') + '*.\nUse /notify on, /notify off, or /notify test.';
+        } else if (/^(on|enable|true)$/i.test(arg)) {
+          notifyEnabled = true;
+          replyText = '🔔 Mobile push notifications turned *ON* (topic: *' + NTFY_TOPIC + '*).';
+        } else if (/^(off|disable|false)$/i.test(arg)) {
+          notifyEnabled = false;
+          replyText = '🔕 Mobile push notifications turned *OFF*.';
+        } else if (/^test$/i.test(arg)) {
+          const prev = notifyEnabled;
+          notifyEnabled = true;
+          await pushNtfy('Simplibot Test', 'Push notifications to your OnePlus N6x are working!', 'high', 'white_check_mark');
+          notifyEnabled = prev;
+          replyText = '🔔 Sent test notification to topic *' + NTFY_TOPIC + '*!';
+        } else {
+          await pushNtfy('Simplibot Alert', arg, 'high', 'bell');
+          replyText = '🔔 Pushed alert to *' + NTFY_TOPIC + '*: "' + arg + '"';
+        }
+        const sent = await sock.sendMessage(jid, { text: replyText });
+        if (sent?.key?.id) sentIds.add(sent.key.id);
+        continue;
+      }
+
       // --- Self-Chat: Call Auto-Reply Toggle (/callreply) ---
       if (/^\/callreply\b/i.test(text)) {
         const arg = text.replace(/^\/callreply\s*/i, '').trim();
