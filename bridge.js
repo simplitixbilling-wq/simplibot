@@ -804,7 +804,7 @@ async function start() {
             { num: '2', cmd: '/run morning', label: 'Run morning briefing now' },
             { num: '3', cmd: '/run backup', label: 'Run backup now' },
             { num: '4', cmd: '/run <name>', label: 'Run any custom workflow' },
-            { num: '5', cmd: '/addwf', label: 'Create workflow in plain English' },
+            { num: '5', cmd: '/addwf <desc>', label: 'Create workflow in plain English' },
             { num: '6', cmd: '/pause <name>', label: 'Pause a scheduled workflow' },
             { num: '7', cmd: '/resume <name>', label: 'Resume a paused workflow' },
             { num: '8', cmd: '/delworkflow <name>', label: 'Delete a workflow' },
@@ -821,37 +821,42 @@ async function start() {
         {
           heading: '📁 *Document & File Management*',
           items: [
-            { num: '12', cmd: '/folders', label: 'List document categories/folders' },
-            { num: '13', cmd: '/upload', label: 'Save document/file into local storage' },
-            { num: '14', cmd: '/deldoc <name>', label: 'Delete a stored document' }
+            { num: '12', cmd: '/folder [name|root]', label: 'Show, create, switch or reset upload folder' },
+            { num: '13', cmd: '/docs', label: 'List all uploaded documents' },
+            { num: '14', cmd: '/doc <question>', label: 'Ask AI across uploaded docs (@folder supported)' },
+            { num: '15', cmd: '/deldoc <name>', label: 'Delete a stored document' },
+            { num: '16', cmd: '/delfolder <name>', label: 'Delete an entire document folder' }
           ]
         },
         {
           heading: '🔍 *Search & Chat Memory*',
           items: [
-            { num: '15', cmd: '/search <query>', label: 'Search indexed WhatsApp chat history' },
-            { num: '16', cmd: '/history', label: 'Show recent persistent chat memory' }
+            { num: '17', cmd: '/wa <query>', label: 'Search indexed WhatsApp chat history (/search)' },
+            { num: '18', cmd: '/history', label: 'Show recent persistent chat memory' },
+            { num: '19', cmd: '/clear', label: 'Reset current conversation memory (/reset)' }
           ]
         },
         {
-          heading: '📍 *Maps, TV & Controls*',
+          heading: '📍 *Maps, TV & Auto-Reply Controls*',
           items: [
-            { num: '17', cmd: '/loc', label: 'Share current GPS location' },
-            { num: '18', cmd: '/map <place>', label: 'Get Google Maps pin link' },
-            { num: '19', cmd: '/route <from> to <to>', label: 'Get Google Maps directions link' },
-            { num: '20', cmd: '/tv', label: 'Control Android TV remote' },
-            { num: '21', cmd: '/callreply <on|off>', label: 'Toggle incoming call auto-reject & reply' },
-            { num: '22', cmd: '/autoreply <away|ai|off>', label: 'Toggle DM away or AI auto-reply' },
-            { num: '23', cmd: '/exclude <number>', label: 'Exclude contact from auto-reply' }
+            { num: '20', cmd: '/loc', label: 'Get current device GPS location' },
+            { num: '21', cmd: '/map <place>', label: 'Get Google Maps pin link' },
+            { num: '22', cmd: '/route <from> to <to>', label: 'Get Google Maps directions link' },
+            { num: '23', cmd: '/tv', label: 'Android TV remote (/vol, /mute, /unmute, /home)' },
+            { num: '24', cmd: '/callreply <on|off>', label: 'Toggle incoming call auto-reject & reply' },
+            { num: '25', cmd: '/autoreply <away|ai|off>', label: 'Toggle DM away or AI auto-reply' },
+            { num: '26', cmd: '/exclude <number>', label: 'Exclude contact (/unexclude, /excluded)' }
           ]
         },
         {
           heading: '🖥️ *System, AI & Help*',
           items: [
-            { num: '24', cmd: '/ai <auto|cloud|local>', label: 'Switch AI mode or check active brain' },
-            { num: '25', cmd: '/web <query>', label: 'Search live web via Tavily' },
-            { num: '26', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
-            { num: '27', cmd: '/cmd', label: 'Show full command list' }
+            { num: '27', cmd: '/ai <auto|cloud|local>', label: 'Switch AI mode or check active brain' },
+            { num: '28', cmd: '/model [name|auto]', label: 'View or switch active cloud LLM model' },
+            { num: '29', cmd: '/local <prompt>', label: 'Force pure offline Gemma 4 chat (no web)' },
+            { num: '30', cmd: '/web <query>', label: 'Deep live web search via Tavily' },
+            { num: '31', cmd: '/status', label: 'Phone battery, RAM, uptime & stats' },
+            { num: '32', cmd: '/cmd', label: 'Show full command list (hi / /help)' }
           ]
         }
       ];
