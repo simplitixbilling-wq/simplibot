@@ -663,11 +663,13 @@ async function start() {
   sock.sendMessage = async (jid, content, options) => {
     const res = await origSendMessage(jid, content, options);
     try {
-      const targetNum = String(jid || '').split('@')[0].split(':')[0];
-      if (notifyEnabled && targetNum === ALLOWED_NUMBER && content) {
+      const jidStr = String(jid || '');
+      const targetNum = jidStr.split('@')[0].split(':')[0];
+      const isSelfChat = targetNum === ALLOWED_NUMBER || jidStr.endsWith('@lid');
+      if (notifyEnabled && isSelfChat && content) {
         const msgText = content.text || content.caption || (content.document ? ('File: ' + (content.fileName || 'Document')) : '');
         if (msgText && !/^(Still processing previous message|Thinking\.\.\.|⏳)/i.test(msgText.trim())) {
-          pushNtfy('Simplibot Reply', msgText, 'high', 'robot');
+          console.log('[ntfy] Pushing reply to ' + NTFY_TOPIC); pushNtfy('Simplibot Reply', msgText, 'high', 'robot');
         }
       }
     } catch (e) {}
