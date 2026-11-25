@@ -1603,3 +1603,182 @@ User request: ${desc}`;
 }
 
 start();
+
+
+// --- SIMPLIBOT_WEB_API: Local HTTP Bridge for Google Apps Script UI ---
+const http = require('http');
+const WEB_API_PORT = 3000;
+const WEB_API_KEY = process.env.SIMPLIBOT_WEB_KEY || 'simplibot-chandu-2026';
+
+async function quickWebContext(query) {
+  try {
+    const r = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query), {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36' }
+    });
+    const html = await r.text();
+    const snippets = [];
+    const re = /class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(html)) && snippets.length < 4) {
+      const clean = m[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;/g, "'").trim();
+      if (clean) snippets.push(clean);
+    }
+    return snippets.join('\n- ');
+  } catch (e) {
+    return '';
+  }
+}
+
+const webServer = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Simplibot-Key');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+
+  if (req.url === '/health' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, brain: typeof lastUsedBrain !== 'undefined' ? lastUsedBrain : MODEL, uptimeSec: Math.round(process.uptime()) }));
+  }
+
+  if (req.url === '/api/ask' && req.method === 'POST') {
+    const key = req.headers['x-simplibot-key'] || '';
+    if (key !== WEB_API_KEY) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Unauthorized' }));
+    }
+
+    let raw = '';
+    req.on('data', chunk => { raw += chunk; if (raw.length > 1e6) req.destroy(); });
+    req.on('end', async () => {
+      try {
+        const body = JSON.parse(raw || '{}');
+        let prompt = String(body.prompt || '').trim();
+        const mode = String(body.mode || 'auto').toLowerCase();
+        let useWeb = Boolean(body.web);
+        let useDocs = Boolean(body.docs);
+        let useWa = Boolean(body.wa);
+
+        if (!prompt) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: 'Empty prompt' }));
+        }
+
+        // 1. Direct TV Remote Commands (/tv, /vol, /mute, /unmute, /home)
+        const tvMatch = prompt.match(/^(\/(?:tv|vol|mute|unmute|home))(?:\s+(.*))?$/i);
+        if (tvMatch) {
+          const cmd = tvMatch[1].toLowerCase();
+          const arg = (tvMatch[2] || '').trim().toLowerCase();
+          let pyCmd = '', count = 1, replyText = '';
+          if (cmd === '/tv') {
+            if (/^(on|wake)$/.test(arg)) { pyCmd = 'POWER'; replyText = '📺 Waking up TV...'; }
+            else if (/^(off|sleep)$/.test(arg)) { pyCmd = 'KEYCODE_POWER'; replyText = '📺 Putting TV to sleep...'; }
+            else replyText = 'Usage: /tv on | /tv off';
+          } else if (cmd === '/vol') {
+            const numMatch = arg.match(/\d+/);
+            const num = numMatch ? parseInt(numMatch[0], 10) : null;
+            if (/\b(up|\+)\b/.test(arg)) {
+              pyCmd = 'KEYCODE_VOLUME_UP';
+              count = num ? Math.max(1, Math.min(15, num > 15 ? Math.round((num / 100) * 15) : num)) : 2;
+              replyText = `🔊 TV Volume UP (+${count} steps)`;
+            } else if (/\b(down|-)\b/.test(arg)) {
+              pyCmd = 'KEYCODE_VOLUME_DOWN';
+              count = num ? Math.max(1, Math.min(15, num > 15 ? Math.round((num / 100) * 15) : num)) : 2;
+              replyText = `🔉 TV Volume DOWN (-${count} steps)`;
+            } else if (num !== null && num >= 0 && num <= 100) {
+              pyCmd = 'KEYCODE_VOLUME_UP';
+              count = Math.max(1, Math.round((num / 100) * 15));
+              replyText = `🔊 Boosting TV volume by ${count} steps (~${num}%)`;
+            } else replyText = 'Usage: /vol up [steps] | /vol down [steps] | /vol <0-100>';
+          } else if (cmd === '/mute' || cmd === '/unmute') {
+            pyCmd = 'KEYCODE_MUTE'; replyText = '🔇 Toggling TV mute';
+          } else if (cmd === '/home') {
+            pyCmd = 'KEYCODE_HOME'; replyText = '🏠 Opening TV Home screen';
+          }
+          if (pyCmd) exec(`python3 ~/tv_cmd.py ${pyCmd} ${count}`, () => {});
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ reply: replyText, brain: 'TV Remote', toolsUsed: ['📺 TV'] }));
+        }
+
+        // 2. Optional Slash Shortcuts (/doc, /wa, /web)
+        if (/^\/doc\s+/i.test(prompt)) { useDocs = true; prompt = prompt.replace(/^\/doc\s+/i, '').trim(); }
+        if (/^\/wa\s+/i.test(prompt)) { useWa = true; prompt = prompt.replace(/^\/wa\s+/i, '').trim(); }
+        if (/^\/web\s+/i.test(prompt)) { useWeb = true; prompt = prompt.replace(/^\/web\s+/i, '').trim(); }
+
+        let sysPrompt = 'You are Simplibot, a sharp, concise personal AI assistant running on Chandan\'s Android server in Bengaluru, India. Current IST time: ' + new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) + '.';
+        const toolsUsed = [];
+
+        // 3. Local Docs Search
+        if (useDocs && typeof searchDocs === 'function') {
+          try {
+            const docRes = await searchDocs(prompt);
+            const docText = typeof docRes === 'string' ? docRes : (docRes ? JSON.stringify(docRes) : '');
+            if (docText && docText.trim()) {
+              sysPrompt += '\n\nLOCAL DOCUMENTS MATCHES:\n' + docText.slice(0, 4000);
+              toolsUsed.push('📄 Docs');
+            }
+          } catch (e) { console.warn('[WebAPI] searchDocs error:', e.message); }
+        }
+
+        // 4. Local WhatsApp History Search
+        if (useWa && typeof searchLocalWhatsApp === 'function') {
+          try {
+            const waRes = await searchLocalWhatsApp(prompt);
+            const waText = typeof waRes === 'string' ? waRes : (waRes ? JSON.stringify(waRes) : '');
+            if (waText && waText.trim()) {
+              sysPrompt += '\n\nWHATSAPP CHAT HISTORY MATCHES:\n' + waText.slice(0, 4000);
+              toolsUsed.push('💬 WA');
+            }
+          } catch (e) { console.warn('[WebAPI] searchLocalWhatsApp error:', e.message); }
+        }
+
+        // 5. Live Web Search (uses existing searchWeb + Tavily/RSS fallback)
+        if (useWeb) {
+          let webText = '';
+          try {
+            if (typeof searchWeb === 'function') {
+              const w = await searchWeb(prompt, true);
+              webText = typeof w === 'string' ? w : (w ? JSON.stringify(w) : '');
+            }
+            if (!webText || !webText.trim()) webText = await quickWebContext(prompt);
+          } catch (e) {
+            webText = await quickWebContext(prompt);
+          }
+          if (webText && webText.trim()) {
+            sysPrompt += '\n\nIMPORTANT: Live web search results are provided below. Use them directly to answer the user and DO NOT say you lack real-time internet access.\n' + webText.slice(0, 4000);
+            toolsUsed.push('🌐 Web');
+          }
+        }
+
+        const messages = Array.isArray(body.history) && body.history.length
+          ? [{ role: 'system', content: sysPrompt }, ...body.history.slice(-8), { role: 'user', content: prompt }]
+          : [{ role: 'system', content: sysPrompt }, { role: 'user', content: prompt }];
+
+        const llmRes = await callLLM({
+          model: MODEL,
+          think: false,
+          options: { temperature: 0.4, num_ctx: 4096 },
+          messages,
+          stream: false
+        }, mode === 'local');
+
+        const data = await llmRes.json();
+        const reply = (data.message?.content || '').trim() || '(No response generated)';
+        const brain = typeof lastUsedBrain !== 'undefined' ? lastUsedBrain : MODEL;
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ reply, brain, toolsUsed }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ error: 'Not found' }));
+});
+
+webServer.listen(WEB_API_PORT, '127.0.0.1', () => {
+  console.log('🌐 Simplibot Web API listening on http://127.0.0.1:' + WEB_API_PORT);
+});
