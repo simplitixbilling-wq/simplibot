@@ -44,6 +44,25 @@ async function pushNtfy(title, body, priority = 'high', tags = 'robot') {
 let aiMode = process.env.LLM_MODE || "auto"; // "auto" | "cloud" | "local"
 let customModelOverride = "";
 const cachedModels = {};
+const providerMetrics = {};
+
+function captureQuotaHeaders(name, headers, usageObj) {
+  if (!headers) return;
+  const getH = (k) => headers.get ? headers.get(k) : headers[k];
+  const prev = providerMetrics[name] || { sessionTokens: 0, sessionCalls: 0 };
+  const addedTokens = usageObj?.total_tokens || 0;
+  providerMetrics[name] = {
+    limitTokens: getH('x-ratelimit-limit-tokens') || prev.limitTokens || null,
+    remainingTokens: getH('x-ratelimit-remaining-tokens') || prev.remainingTokens || null,
+    resetTokens: getH('x-ratelimit-reset-tokens') || prev.resetTokens || null,
+    limitRequests: getH('x-ratelimit-limit-requests') || prev.limitRequests || null,
+    remainingRequests: getH('x-ratelimit-remaining-requests') || prev.remainingRequests || null,
+    resetRequests: getH('x-ratelimit-reset-requests') || prev.resetRequests || null,
+    sessionTokens: prev.sessionTokens + addedTokens,
+    sessionCalls: prev.sessionCalls + (addedTokens > 0 ? 1 : 0),
+    updatedAt: new Date().toLocaleTimeString()
+  };
+}
 let lastUsedBrain = "None yet";
 
 async function resolveProviderModel(name, apiUrl, apiKey, defaultModel) {
@@ -55,8 +74,8 @@ async function resolveProviderModel(name, apiUrl, apiKey, defaultModel) {
     const r = await fetch(modelsUrl, { headers: { "Authorization": "Bearer " + apiKey } });
     if (r.ok) {
       const d = await r.json();
-      let ids = (d.data || []).map(m => m.id).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id));
-      if (apiUrl.includes("openrouter.ai")) {
+      let ids = (d.data || []).map(m => (m.id || "").replace(/^models\//, "")).filter(id => id && !/whisper|orpheus|tts|guard|embed|moderation|audio|dall-e|image/i.test(id));
+      if (apiUrl.includes("openrouter.ai") || apiUrl.includes("kilo.ai")) {
         const freeIds = ids.filter(id => id.endsWith(":free") || id === "openrouter/free");
         if (freeIds.length) ids = freeIds;
       }
@@ -74,20 +93,35 @@ async function resolveProviderModel(name, apiUrl, apiKey, defaultModel) {
   return cachedModels[name] || "";
 }
 
+const PROVIDERS_FILE = require('path').join(process.env.HOME, 'wa-claude', 'providers.json');
+
 function getCloudChain() {
+  const fs = require('fs');
+  try {
+    if (fs.existsSync(PROVIDERS_FILE)) {
+      const data = JSON.parse(fs.readFileSync(PROVIDERS_FILE, 'utf8'));
+      return (data.providers || []).filter(p => p.enabled !== false && p.key);
+    }
+  } catch (e) {
+    console.warn("Failed to read providers.json, falling back to .env:", e.message);
+  }
+
   const chain = [];
   if (process.env.GROQ_API_KEY) {
-    chain.push({ name: "Groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env.GROQ_API_KEY, defaultModel: "" });
+    chain.push({ id: "groq", name: "Groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env.GROQ_API_KEY, defaultModel: "", enabled: true });
   }
   if (process.env.OPENROUTER_API_KEY) {
-    chain.push({ name: "OpenRouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, defaultModel: "openrouter/free" });
+    chain.push({ id: "openrouter", name: "OpenRouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, defaultModel: "openrouter/free", enabled: true });
   }
   if (process.env.NVIDIA_API_KEY) {
-    chain.push({ name: "NVIDIA", url: "https://integrate.api.nvidia.com/v1/chat/completions", key: process.env.NVIDIA_API_KEY, defaultModel: "" });
+    chain.push({ id: "nvidia", name: "NVIDIA NIM", url: "https://integrate.api.nvidia.com/v1/chat/completions", key: process.env.NVIDIA_API_KEY, defaultModel: "", enabled: true });
   }
   if (process.env.LLM_API_KEY) {
-    chain.push({ name: "CustomCloud", url: process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions", key: process.env.LLM_API_KEY, defaultModel: "" });
+    chain.push({ id: "custom", name: "CustomCloud", url: process.env.LLM_API_URL || "https://api.groq.com/openai/v1/chat/completions", key: process.env.LLM_API_KEY, defaultModel: "", enabled: true });
   }
+  try {
+    fs.writeFileSync(PROVIDERS_FILE, JSON.stringify({ providers: chain }, null, 2));
+  } catch (e) {}
   return chain;
 }
 
@@ -120,6 +154,7 @@ async function callLLM(payload, forceLocal = false) {
         });
         if (r.ok) {
           const d = await r.json();
+          captureQuotaHeaders(p.name, r.headers, d.usage);
           const txt = d.choices?.[0]?.message?.content;
           if (txt) {
             const actualModel = d.model || mdl;
@@ -805,6 +840,9 @@ async function start() {
         if (now - (lastAutoReply.get(jid) || 0) < cooldown) continue;
         lastAutoReply.set(jid, now);
 
+        console.log('⏳ Waiting 15s before auto-reply to:', jid);
+        await new Promise(r => setTimeout(r, 15000));
+        if (autoReplyMode === 'off') continue;
         if (autoReplyMode === 'away') {
           const sent = await sock.sendMessage(jid, { text: awayMessage });
           if (sent?.key?.id) sentIds.add(sent.key.id);
@@ -1607,6 +1645,36 @@ start();
 
 // --- SIMPLIBOT_WEB_API: Local HTTP Bridge for Google Apps Script UI ---
 const http = require('http');
+
+async function callNativeGemini(apiKey, model, messages, maxTokens = 1024) {
+  const cleanModel = (model || "gemini-2.5-flash").replace(/^models\//, "");
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${cleanModel}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const systemMsg = messages.find(m => m.role === "system");
+  const contents = messages
+    .filter(m => m.role !== "system")
+    .map(m => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [{ text: String(m.content || "") }]
+    }));
+  const body = {
+    contents,
+    generationConfig: { maxOutputTokens: maxTokens }
+  };
+  if (systemMsg) {
+    body.systemInstruction = { parts: [{ text: String(systemMsg.content || "") }] };
+  }
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+  const text = data.candidates?.[0]?.content?.parts?.map(p => p.text).join("") || "";
+  if (!text) throw new Error("Empty native Gemini response");
+  return { text, model: cleanModel, usage: data.usageMetadata || {} };
+}
+
 const WEB_API_PORT = 3000;
 const WEB_API_KEY = process.env.SIMPLIBOT_WEB_KEY || 'simplibot-chandu-2026';
 
@@ -1638,6 +1706,172 @@ const webServer = http.createServer(async (req, res) => {
   if (req.url === '/health' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok: true, brain: typeof lastUsedBrain !== 'undefined' ? lastUsedBrain : MODEL, uptimeSec: Math.round(process.uptime()) }));
+  }
+
+  
+  // --- PROVIDER MANAGEMENT API ---
+  if (req.url === '/api/providers' && req.method === 'GET') {
+    const fs = require('fs');
+    try {
+      let chain = fs.existsSync(PROVIDERS_FILE)
+        ? (JSON.parse(fs.readFileSync(PROVIDERS_FILE, 'utf8')).providers || [])
+        : getCloudChain();
+      const safeChain = chain.map(p => ({
+        ...p,
+        key: p.key ? (p.key.substring(0, 6) + "••••••••" + p.key.slice(-4)) : "",
+        activeModel: cachedModels[p.name] || p.defaultModel || "Auto-discover",
+        quota: providerMetrics[p.name] || null
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: true, providers: safeChain }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ success: false, error: e.message }));
+    }
+  }
+
+  if (req.url === '/api/providers' && req.method === 'POST') {
+    const fs = require('fs');
+    let bodyStr = '';
+    req.on('data', chunk => bodyStr += chunk);
+    req.on('end', () => {
+      try {
+        const incoming = JSON.parse(bodyStr);
+        let existing = fs.existsSync(PROVIDERS_FILE)
+          ? (JSON.parse(fs.readFileSync(PROVIDERS_FILE, 'utf8')).providers || [])
+          : [];
+        const updated = (incoming.providers || []).map(inc => {
+          const found = existing.find(e => e.id === inc.id);
+          const keyToSave = (inc.key && inc.key.includes('••••')) ? (found ? found.key : '') : (inc.key || '').trim();
+          return {
+            id: inc.id || ('p_' + Math.random().toString(36).substring(2, 9)),
+            name: (inc.name || 'Provider').trim(),
+            url: (inc.url || '').trim(),
+            key: keyToSave,
+            defaultModel: (inc.defaultModel || '').trim(),
+            enabled: inc.enabled !== false
+          };
+        });
+        fs.writeFileSync(PROVIDERS_FILE, JSON.stringify({ providers: updated }, null, 2));
+        for (const k in cachedModels) delete cachedModels[k];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, message: "Saved " + updated.length + " providers" }));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
+  
+  if (req.url === '/api/providers/quota' && req.method === 'POST') {
+    const fs = require('fs');
+    let bodyStr = '';
+    req.on('data', chunk => bodyStr += chunk);
+    req.on('end', async () => {
+      try {
+        const { id, name, url, key, defaultModel } = JSON.parse(bodyStr);
+        let realKey = (key || '').trim();
+        if (realKey.includes('••••') && fs.existsSync(PROVIDERS_FILE)) {
+          const existing = JSON.parse(fs.readFileSync(PROVIDERS_FILE, 'utf8')).providers || [];
+          const found = existing.find(e => e.id === id);
+          if (found) realKey = found.key;
+        }
+        if (!realKey) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: "API key is empty" }));
+        }
+
+        // OpenRouter dedicated key & credit endpoint
+        if (url.includes('openrouter.ai')) {
+          const kr = await fetch('https://openrouter.ai/api/v1/key', {
+            headers: { 'Authorization': 'Bearer ' + realKey }
+          });
+          const kd = await kr.json().catch(() => ({}));
+          if (kr.ok && kd.data) {
+            const info = {
+              type: 'credits',
+              usageUsd: kd.data.usage ?? 0,
+              limitRemaining: kd.data.limit_remaining,
+              isFreeTier: kd.data.is_free_tier,
+              rateLimit: kd.data.rate_limit || null,
+              updatedAt: new Date().toLocaleTimeString()
+            };
+            providerMetrics[name] = { ...(providerMetrics[name] || {}), openrouter: info, updatedAt: info.updatedAt };
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({ success: true, quota: providerMetrics[name] }));
+          }
+        }
+
+        // Standard OpenAI-compatible 1-token probe to read x-ratelimit-* headers
+        const probeName = (name || 'Probe') + '_' + Date.now();
+        const mdl = await resolveProviderModel(probeName, url, realKey, defaultModel);
+        delete cachedModels[probeName];
+        if (!mdl) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: "No model ID resolved for probe" }));
+        }
+        const pr = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + realKey },
+          body: JSON.stringify({ model: mdl, messages: [{ role: "user", content: "." }], max_tokens: 1 })
+        });
+        const pd = await pr.json().catch(() => ({}));
+        captureQuotaHeaders(name, pr.headers, pd.usage);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: pr.ok,
+          quota: providerMetrics[name] || null,
+          error: pr.ok ? null : (pd.error?.message || ("HTTP " + pr.status))
+        }));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
+  if (req.url === '/api/providers/test' && req.method === 'POST') {
+    const fs = require('fs');
+    let bodyStr = '';
+    req.on('data', chunk => bodyStr += chunk);
+    req.on('end', async () => {
+      try {
+        const { id, name, url, key, defaultModel } = JSON.parse(bodyStr);
+        let realKey = (key || '').trim();
+        if (realKey.includes('••••') && fs.existsSync(PROVIDERS_FILE)) {
+          const existing = JSON.parse(fs.readFileSync(PROVIDERS_FILE, 'utf8')).providers || [];
+          const found = existing.find(e => e.id === id);
+          if (found) realKey = found.key;
+        }
+        const testName = (name || 'Test') + '_' + Date.now();
+        const mdl = await resolveProviderModel(testName, url, realKey, defaultModel);
+        delete cachedModels[testName];
+        if (!mdl) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: "Could not discover or resolve a model ID. Enter a Model ID manually." }));
+        }
+        const testRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + realKey },
+          body: JSON.stringify({ model: mdl, messages: [{ role: "user", content: "Reply OK" }], max_tokens: 32 })
+        });
+        const d = await testRes.json().catch(() => ({}));
+        const reply = d.choices?.[0]?.message?.content || d.choices?.[0]?.message?.reasoning_content;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          success: testRes.ok && !!reply,
+          model: d.model || mdl,
+          error: (testRes.ok && reply) ? null : (d.error?.message || d.detail || ("HTTP " + testRes.status + " (empty reply from " + mdl + ")"))
+        }));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: false, error: e.message }));
+      }
+    });
+    return;
   }
 
   if (req.url === '/api/ask' && req.method === 'POST') {
@@ -1694,7 +1928,7 @@ const webServer = http.createServer(async (req, res) => {
           } else if (cmd === '/home') {
             pyCmd = 'KEYCODE_HOME'; replyText = '🏠 Opening TV Home screen';
           }
-          if (pyCmd) exec(`python3 ~/tv_cmd.py ${pyCmd} ${count}`, () => {});
+          if (pyCmd) require('child_process').exec(`python3 ~/tv_cmd.py ${pyCmd} ${count}`, () => {});
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ reply: replyText, brain: 'TV Remote', toolsUsed: ['📺 TV'] }));
         }
@@ -1732,7 +1966,7 @@ const webServer = http.createServer(async (req, res) => {
         }
 
         // 5. Live Web Search (uses existing searchWeb + Tavily/RSS fallback)
-        if (useWeb) {
+        if (useWeb && !/^(hi|hello|hey|yo|sup|good morning|good evening)[!.?\s]*$/i.test(prompt)) {
           let webText = '';
           try {
             if (typeof searchWeb === 'function') {
@@ -1756,7 +1990,7 @@ const webServer = http.createServer(async (req, res) => {
         const llmRes = await callLLM({
           model: MODEL,
           think: false,
-          options: { temperature: 0.4, num_ctx: 4096 },
+          options: { temperature: 0.3, num_ctx: mode === 'local' ? 1024 : 4096, use_mmap: true, use_mlock: false },
           messages,
           stream: false
         }, mode === 'local');
