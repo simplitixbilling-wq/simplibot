@@ -125,48 +125,44 @@ function getCloudChain() {
   return chain;
 }
 
+const providerCooldowns = {};
+function tripProviderCooldown(p, st, h) { const k = p.id || p.name; let sec = st === 429 ? 60 : 20; const ra = h?.get?.("retry-after"); if (ra && !Number.isNaN(Number(ra)) && Number(ra) > 0) sec = Math.min(Math.ceil(Number(ra)), 600); providerCooldowns[k] = Date.now() + sec * 1000; console.warn(`⚡ Circuit breaker: ${p.name} paused ${sec}s (HTTP ${st})`); }
 async function callLLM(payload, forceLocal = false) {
   const chain = getCloudChain();
   if (!forceLocal && aiMode !== "local" && chain.length > 0) {
-    const oaiMessages = (payload.messages || []).map(m => {
-      if (Array.isArray(m.images) && m.images.length > 0) {
-        return {
-          role: m.role,
-          content: [
-            { type: "text", text: m.content || "" },
-            ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))
-          ]
-        };
-      }
-      return { role: m.role, content: m.content };
-    });
-
+    const oaiMessages = (payload.messages || []).map(m => (Array.isArray(m.images) && m.images.length > 0) ? { role: m.role, content: [{ type: "text", text: m.content || "" }, ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))] } : { role: m.role, content: m.content });
     for (const p of chain) {
+      const pKey = p.id || p.name; const until = providerCooldowns[pKey] || 0;
+      if (Date.now() < until) { console.log(`⏭️ Skipping ${p.name} (${Math.ceil((until - Date.now()) / 1000)}s left)`); continue; }
       try {
-        const mdl = await resolveProviderModel(p.name, p.url, p.key, p.defaultModel);
+        const isGem = /generativelanguage\.googleapis\.com/i.test(p.url || "");
+        const mdl = isGem ? (p.defaultModel || "gemini-2.5-flash") : await resolveProviderModel(p.name, p.url, p.key, p.defaultModel);
         if (!mdl) continue;
-        const body = { model: mdl, messages: oaiMessages, temperature: payload.options?.temperature ?? 0.2 };
-        if (payload.format === "json") body.response_format = { type: "json_object" };
-        const r = await fetch(p.url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + p.key },
-          body: JSON.stringify(body)
-        });
-        if (r.ok) {
-          const d = await r.json();
-          captureQuotaHeaders(p.name, r.headers, d.usage);
-          const txt = d.choices?.[0]?.message?.content;
-          if (txt) {
-            const actualModel = d.model || mdl;
-            lastUsedBrain = `${p.name} (${actualModel})`;
-            console.log("Replied via:", lastUsedBrain);
-            return { ok: true, json: async () => ({ message: { content: txt } }) };
-          }
+        let r;
+        if (isGem) {
+          const sys = (payload.messages || []).filter(m => m.role === "system").map(m => m.content).join("\n");
+          const contents = (payload.messages || []).filter(m => m.role !== "system").map(m => { const parts = [{ text: m.content || "" }]; if (Array.isArray(m.images)) m.images.forEach(img => parts.push({ inlineData: { mimeType: "image/jpeg", data: img } })); return { role: m.role === "assistant" ? "model" : "user", parts }; });
+          const gBody = { contents, generationConfig: { temperature: payload.options?.temperature ?? 0.2 } };
+          if (sys) gBody.systemInstruction = { parts: [{ text: sys }] };
+          if (payload.format === "json") gBody.generationConfig.responseMimeType = "application/json";
+          const base = p.url.replace(/\/$/, "");
+          const ep = base.includes(":generateContent") ? `${base}?key=${p.key}` : `${base}/models/${mdl}:generateContent?key=${p.key}`;
+          r = await fetch(ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(gBody) });
+        } else {
+          const body = { model: mdl, messages: oaiMessages, temperature: payload.options?.temperature ?? 0.2 };
+          if (payload.format === "json") body.response_format = { type: "json_object" };
+          r = await fetch(p.url, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + p.key }, body: JSON.stringify(body) });
         }
+        if (r.ok) {
+          delete providerCooldowns[pKey]; const d = await r.json();
+          const usage = isGem && d.usageMetadata ? { prompt_tokens: d.usageMetadata.promptTokenCount || 0, completion_tokens: d.usageMetadata.candidatesTokenCount || 0 } : d.usage;
+          captureQuotaHeaders(p.name, r.headers, usage);
+          const txt = isGem ? d.candidates?.[0]?.content?.parts?.map(pt => pt.text).join("") : d.choices?.[0]?.message?.content;
+          if (txt) { lastUsedBrain = `${p.name} (${d.model || mdl})`; console.log("Replied via:", lastUsedBrain); return { ok: true, json: async () => ({ message: { content: txt } }) }; }
+        }
+        if (r.status === 429 || r.status >= 500) tripProviderCooldown(p, r.status, r.headers);
         console.warn(`${p.name} (${mdl}) failed HTTP ${r.status}, trying next fallback...`);
-      } catch (e) {
-        console.warn(`${p.name} error (${e.message}), trying next fallback...`);
-      }
+      } catch (e) { console.warn(`${p.name} error (${e.message}), trying next fallback...`); }
     }
   }
   lastUsedBrain = `Local Ollama (${MODEL})`;
