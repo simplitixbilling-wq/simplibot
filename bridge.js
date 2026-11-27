@@ -125,44 +125,48 @@ function getCloudChain() {
   return chain;
 }
 
-const providerCooldowns = {};
-function tripProviderCooldown(p, st, h) { const k = p.id || p.name; let sec = st === 429 ? 60 : 20; const ra = h?.get?.("retry-after"); if (ra && !Number.isNaN(Number(ra)) && Number(ra) > 0) sec = Math.min(Math.ceil(Number(ra)), 600); providerCooldowns[k] = Date.now() + sec * 1000; console.warn(`⚡ Circuit breaker: ${p.name} paused ${sec}s (HTTP ${st})`); }
 async function callLLM(payload, forceLocal = false) {
   const chain = getCloudChain();
   if (!forceLocal && aiMode !== "local" && chain.length > 0) {
-    const oaiMessages = (payload.messages || []).map(m => (Array.isArray(m.images) && m.images.length > 0) ? { role: m.role, content: [{ type: "text", text: m.content || "" }, ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))] } : { role: m.role, content: m.content });
+    const oaiMessages = (payload.messages || []).map(m => {
+      if (Array.isArray(m.images) && m.images.length > 0) {
+        return {
+          role: m.role,
+          content: [
+            { type: "text", text: m.content || "" },
+            ...m.images.map(img => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + img } }))
+          ]
+        };
+      }
+      return { role: m.role, content: m.content };
+    });
+
     for (const p of chain) {
-      const pKey = p.id || p.name; const until = providerCooldowns[pKey] || 0;
-      if (Date.now() < until) { console.log(`⏭️ Skipping ${p.name} (${Math.ceil((until - Date.now()) / 1000)}s left)`); continue; }
       try {
-        const isGem = /generativelanguage\.googleapis\.com/i.test(p.url || "");
-        const mdl = isGem ? (p.defaultModel || "gemini-2.5-flash") : await resolveProviderModel(p.name, p.url, p.key, p.defaultModel);
+        const mdl = await resolveProviderModel(p.name, p.url, p.key, p.defaultModel);
         if (!mdl) continue;
-        let r;
-        if (isGem) {
-          const sys = (payload.messages || []).filter(m => m.role === "system").map(m => m.content).join("\n");
-          const contents = (payload.messages || []).filter(m => m.role !== "system").map(m => { const parts = [{ text: m.content || "" }]; if (Array.isArray(m.images)) m.images.forEach(img => parts.push({ inlineData: { mimeType: "image/jpeg", data: img } })); return { role: m.role === "assistant" ? "model" : "user", parts }; });
-          const gBody = { contents, generationConfig: { temperature: payload.options?.temperature ?? 0.2 } };
-          if (sys) gBody.systemInstruction = { parts: [{ text: sys }] };
-          if (payload.format === "json") gBody.generationConfig.responseMimeType = "application/json";
-          const base = p.url.replace(/\/$/, "");
-          const ep = base.includes(":generateContent") ? `${base}?key=${p.key}` : `${base}/models/${mdl}:generateContent?key=${p.key}`;
-          r = await fetch(ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(gBody) });
-        } else {
-          const body = { model: mdl, messages: oaiMessages, temperature: payload.options?.temperature ?? 0.2 };
-          if (payload.format === "json") body.response_format = { type: "json_object" };
-          r = await fetch(p.url, { method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + p.key }, body: JSON.stringify(body) });
-        }
+        const body = { model: mdl, messages: oaiMessages, temperature: payload.options?.temperature ?? 0.2 };
+        if (payload.format === "json") body.response_format = { type: "json_object" };
+        const r = await fetch(p.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + p.key },
+          body: JSON.stringify(body)
+        });
         if (r.ok) {
-          delete providerCooldowns[pKey]; const d = await r.json();
-          const usage = isGem && d.usageMetadata ? { prompt_tokens: d.usageMetadata.promptTokenCount || 0, completion_tokens: d.usageMetadata.candidatesTokenCount || 0 } : d.usage;
-          captureQuotaHeaders(p.name, r.headers, usage);
-          const txt = isGem ? d.candidates?.[0]?.content?.parts?.map(pt => pt.text).join("") : d.choices?.[0]?.message?.content;
-          if (txt) { lastUsedBrain = `${p.name} (${d.model || mdl})`; console.log("Replied via:", lastUsedBrain); return { ok: true, json: async () => ({ message: { content: txt } }) }; }
+          const d = await r.json();
+          captureQuotaHeaders(p.name, r.headers, d.usage);
+          const txt = d.choices?.[0]?.message?.content;
+          if (txt) {
+            const actualModel = d.model || mdl;
+            lastUsedBrain = `${p.name} (${actualModel})`;
+            console.log("Replied via:", lastUsedBrain);
+            return { ok: true, json: async () => ({ message: { content: txt } }) };
+          }
         }
-        if (r.status === 429 || r.status >= 500) tripProviderCooldown(p, r.status, r.headers);
         console.warn(`${p.name} (${mdl}) failed HTTP ${r.status}, trying next fallback...`);
-      } catch (e) { console.warn(`${p.name} error (${e.message}), trying next fallback...`); }
+      } catch (e) {
+        console.warn(`${p.name} error (${e.message}), trying next fallback...`);
+      }
     }
   }
   lastUsedBrain = `Local Ollama (${MODEL})`;
@@ -369,32 +373,48 @@ function isWhatsAppSearch(text) {
 }
 
 function searchLocalWhatsApp(query) {
-  const clean = query.replace(/^\/wa\s+/i, '').toLowerCase();
+  const clean = query.replace(/^\/wa\s+/i, "").toLowerCase();
   const stopWords = new Set([
-    'what', 'whats', "what's", 'is', 'the', 'last', 'latest', 'recent', 'message', 'messages', 'msg',
-    'sent', 'send', 'by', 'from', 'in', 'on', 'whatsapp', 'did', 'say', 'said', 'about', 'to', 'me',
-    'find', 'search', 'check', 'tell', 'show', 'chat', 'with', 'person', 'any', 'of'
+    "what", "whats", "what's", "when", "where", "who", "whom", "whose", "why", "how", "which",
+    "is", "are", "was", "were", "will", "would", "can", "could", "should", "do", "does", "did",
+    "the", "a", "an", "and", "or", "but", "if", "then", "else", "for", "with", "about", "against",
+    "last", "latest", "recent", "previous", "earlier", "before", "after", "ago", "back", "day", "days",
+    "message", "messages", "msg", "msgs", "chat", "chats", "history", "group", "person",
+    "sent", "send", "by", "from", "in", "on", "at", "to", "me", "my", "we", "us", "our", "you", "your",
+    "he", "she", "it", "they", "them", "this", "that", "these", "those", "there", "here",
+    "say", "said", "says", "tell", "told", "ask", "asked", "discuss", "discussed", "discussion",
+    "talk", "talked", "talking", "mention", "mentioned", "find", "search", "check", "show", "give",
+    "any", "some", "all", "of", "part", "may", "maybe", "be", "been", "being", "have", "has", "had"
   ]);
-  const terms = clean.replace(/[^\w\s+]/g, ' ').split(/\s+/).filter((w) => w.length >= 2 && !stopWords.has(w));
+  const terms = clean.replace(/[^\w\s+]/g, " ").split(/\s+/).filter((w) => w.length >= 2 && !stopWords.has(w));
 
   if (terms.length === 0) {
-    return store.messages.slice(-10).reverse()
-      .map((m) => `[${new Date(m.ts).toLocaleString('en-IN')}] ${m.senderName} (${m.chatName}): ${m.text}`).join('\n');
+    return store.messages.slice(-15).reverse()
+      .map((m) => `[${new Date(m.ts).toLocaleString("en-IN")}] ${m.senderName} (${m.chatName}): ${m.text}`).join("\n");
   }
 
-  const matches = [];
-  for (let i = store.messages.length - 1; i >= 0 && matches.length < 12; i--) {
+  const scored = [];
+  for (let i = store.messages.length - 1; i >= 0; i--) {
     const m = store.messages[i];
-    const resolvedSender = (store.contacts[m.senderJid] || m.senderName || '').toLowerCase();
-    const resolvedChat = (store.contacts[m.jid] || m.chatName || '').toLowerCase();
+    const resolvedSender = (store.contacts[m.senderJid] || m.senderName || "").toLowerCase();
+    const resolvedChat = (store.contacts[m.jid] || m.chatName || "").toLowerCase();
     const haystack = `${resolvedSender} ${resolvedChat} ${m.senderJid} ${m.jid} ${m.text}`.toLowerCase();
-    if (terms.some((t) => haystack.includes(t))) {
+    let hits = 0;
+    for (const t of terms) {
+      if (haystack.includes(t)) hits++;
+    }
+    if (hits > 0) {
       const displaySender = store.contacts[m.senderJid] || m.senderName;
       const displayChat = store.contacts[m.jid] || m.chatName;
-      matches.push(`[${new Date(m.ts).toLocaleString('en-IN')}] ${displaySender} (chat: ${displayChat}): ${m.text}`);
+      scored.push({
+        hits,
+        idx: i,
+        line: `[${new Date(m.ts).toLocaleString("en-IN")}] ${displaySender} (chat: ${displayChat}): ${m.text}`
+      });
     }
   }
-  return matches.join('\n');
+  scored.sort((a, b) => b.hits - a.hits || b.idx - a.idx);
+  return scored.slice(0, 25).map((s) => s.line).join("\n");
 }
 
 // --- Web Search Helpers ---
@@ -1423,7 +1443,7 @@ User request: ${desc}`;
         }
 
         if (pyCmd) {
-          exec(`python3 ~/tv_cmd.py ${pyCmd} ${count}`, (err, _out, stderr) => {
+          exec(`PATH=/data/data/com.termux/files/usr/bin:$PATH /data/data/com.termux/files/usr/bin/python3 ${process.env.HOME}/tv_cmd.py ${pyCmd} ${count}`, (err, _out, stderr) => {
             if (err) console.error("TV Remote error:", stderr || err.message);
           });
         }
@@ -1672,7 +1692,7 @@ async function callNativeGemini(apiKey, model, messages, maxTokens = 1024) {
 }
 
 const WEB_API_PORT = 3000;
-const WEB_API_KEY = process.env.SIMPLIBOT_WEB_KEY || 'simplibot-chandu-2026';
+const WEB_API_KEY = process.env.SIMPLIBOT_API_KEY || process.env.SIMPLIBOT_WEB_KEY || "simplibot-chandu-2026";
 
 async function quickWebContext(query) {
   try {
@@ -1699,7 +1719,28 @@ const webServer = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
 
-  if (req.url === '/health' && req.method === 'GET') {
+  if ((req.url === "/" || req.url === "/index.html") && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    return res.end(fs.readFileSync(path.join(__dirname, "cockpit.html")));
+  }
+  if (req.url === "/api/ping" && req.method === "POST") {
+    const key = req.headers["x-simplibot-key"] || "";
+    if (key !== WEB_API_KEY) { res.writeHead(401, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ error: "Unauthorized" })); }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+  const reqPath = req.url.split("?")[0];
+  if ((reqPath === "/" || reqPath === "/index.html") && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    return res.end(fs.readFileSync(path.join(__dirname, "cockpit.html")));
+  }
+  if (reqPath === "/api/ping" && req.method === "POST") {
+    const key = req.headers["x-simplibot-key"] || "";
+    if (key !== WEB_API_KEY) { res.writeHead(401, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ error: "Unauthorized" })); }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+  if (reqPath === "/health" && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok: true, brain: typeof lastUsedBrain !== 'undefined' ? lastUsedBrain : MODEL, uptimeSec: Math.round(process.uptime()) }));
   }
@@ -1870,6 +1911,111 @@ const webServer = http.createServer(async (req, res) => {
     return;
   }
 
+  // --- Local Docs Folder Manager (/api/docs) ---
+  if (req.url.startsWith('/api/docs')) {
+    const key = req.headers['x-simplibot-key'] || '';
+    if (key !== WEB_API_KEY) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Unauthorized' }));
+    }
+    const fs = require('fs');
+    const pathMod = require('path');
+    const baseDocs = typeof DOCS_DIR !== 'undefined' ? DOCS_DIR : pathMod.join(process.env.HOME, 'simplibot', 'docs');
+    if (!fs.existsSync(baseDocs)) fs.mkdirSync(baseDocs, { recursive: true });
+
+    const safeSub = (rel) => {
+      const cleaned = String(rel || '').replace(/^\/+/, '');
+      const full = pathMod.resolve(baseDocs, cleaned);
+      if (!full.startsWith(pathMod.resolve(baseDocs))) throw new Error('Invalid path');
+      return full;
+    };
+
+    if (req.url.startsWith('/api/docs/list') && req.method === 'GET') {
+      try {
+        const u = new URL(req.url, 'http://localhost');
+        const sub = u.searchParams.get('dir') || '';
+        const targetDir = safeSub(sub);
+        const entries = fs.existsSync(targetDir) ? fs.readdirSync(targetDir, { withFileTypes: true }) : [];
+        const items = entries.map(e => {
+          const full = pathMod.join(targetDir, e.name);
+          const st = fs.statSync(full);
+          return {
+            name: e.name,
+            isDir: e.isDirectory(),
+            size: e.isDirectory() ? 0 : st.size,
+            mtime: st.mtimeMs
+          };
+        }).sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: true, root: baseDocs, dir: sub, items }));
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ success: false, error: e.message }));
+      }
+    }
+
+    if (req.url === '/api/docs/upload' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', c => { raw += c; if (raw.length > 25e6) req.destroy(); });
+      req.on('end', () => {
+        try {
+          const { dir, filename, base64 } = JSON.parse(raw || '{}');
+          const safeName = pathMod.basename(String(filename || '')).replace(/[^\w.\-() ]+/g, '_');
+          if (!safeName || !base64) throw new Error('Missing filename or data');
+          const destDir = safeSub(dir || '');
+          if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+          const destFile = pathMod.join(destDir, safeName);
+          fs.writeFileSync(destFile, Buffer.from(base64, 'base64'));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: true, saved: safeName }));
+        } catch (e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: e.message }));
+        }
+      });
+      return;
+    }
+
+    if (req.url === '/api/docs/mkdir' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', c => raw += c);
+      req.on('end', () => {
+        try {
+          const { dir, folder } = JSON.parse(raw || '{}');
+          const safeFolder = pathMod.basename(String(folder || '')).replace(/[^\w\-]+/g, '-');
+          if (!safeFolder) throw new Error('Invalid folder name');
+          const dest = pathMod.join(safeSub(dir || ''), safeFolder);
+          fs.mkdirSync(dest, { recursive: true });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: true }));
+        } catch (e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: e.message }));
+        }
+      });
+      return;
+    }
+
+    if (req.url === '/api/docs/delete' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', c => raw += c);
+      req.on('end', () => {
+        try {
+          const { dir, name } = JSON.parse(raw || '{}');
+          const target = pathMod.join(safeSub(dir || ''), pathMod.basename(String(name || '')));
+          if (target === pathMod.resolve(baseDocs)) throw new Error('Cannot delete root');
+          fs.rmSync(target, { recursive: true, force: true });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: true }));
+        } catch (e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ success: false, error: e.message }));
+        }
+      });
+      return;
+    }
+  }
+
   if (req.url === '/api/ask' && req.method === 'POST') {
     const key = req.headers['x-simplibot-key'] || '';
     if (key !== WEB_API_KEY) {
@@ -1924,7 +2070,7 @@ const webServer = http.createServer(async (req, res) => {
           } else if (cmd === '/home') {
             pyCmd = 'KEYCODE_HOME'; replyText = '🏠 Opening TV Home screen';
           }
-          if (pyCmd) require('child_process').exec(`python3 ~/tv_cmd.py ${pyCmd} ${count}`, () => {});
+          if (pyCmd) require('child_process').exec(`PATH=/data/data/com.termux/files/usr/bin:$PATH /data/data/com.termux/files/usr/bin/python3 ${process.env.HOME}/tv_cmd.py ${pyCmd} ${count}`, () => {});
           res.writeHead(200, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ reply: replyText, brain: 'TV Remote', toolsUsed: ['📺 TV'] }));
         }
