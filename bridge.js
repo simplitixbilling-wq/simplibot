@@ -1931,6 +1931,53 @@ const webServer = http.createServer(async (req, res) => {
     return;
   }
 
+  // --- Headless Workflows Manager API (/api/workflows) ---
+  if (req.url === "/api/workflows" && req.method === "GET") {
+    const key = req.headers["x-simplibot-key"] || "";
+    if (key !== WEB_API_KEY) {
+      res.writeHead(401, {"Content-Type": "application/json"});
+      return res.end(JSON.stringify({ error: "Unauthorized" }));
+    }
+    try {
+      const fs = require("fs");
+      const pathMod = require("path");
+      const wfPath = pathMod.join(__dirname, "workflows.json");
+      const list = fs.existsSync(wfPath) ? JSON.parse(fs.readFileSync(wfPath, "utf8")) : [];
+      res.writeHead(200, {"Content-Type": "application/json"});
+      return res.end(JSON.stringify({ success: true, workflows: list }));
+    } catch (e) {
+      res.writeHead(500, {"Content-Type": "application/json"});
+      return res.end(JSON.stringify({ success: false, error: e.message }));
+    }
+  }
+
+  if (req.url === "/api/workflows" && req.method === "POST") {
+    const key = req.headers["x-simplibot-key"] || "";
+    if (key !== WEB_API_KEY) {
+      res.writeHead(401, {"Content-Type": "application/json"});
+      return res.end(JSON.stringify({ error: "Unauthorized" }));
+    }
+    let bodyStr = "";
+    req.on("data", chunk => bodyStr += chunk);
+    req.on("end", () => {
+      try {
+        const { workflows: newWfs } = JSON.parse(bodyStr || "{}");
+        if (!Array.isArray(newWfs)) throw new Error("Invalid workflows array");
+        const fs = require("fs");
+        const pathMod = require("path");
+        const wfPath = pathMod.join(__dirname, "workflows.json");
+        fs.writeFileSync(wfPath, JSON.stringify(newWfs, null, 2));
+        if (typeof loadWorkflows === "function") loadWorkflows();
+        res.writeHead(200, {"Content-Type": "application/json"});
+        return res.end(JSON.stringify({ success: true, count: newWfs.length }));
+      } catch (e) {
+        res.writeHead(400, {"Content-Type": "application/json"});
+        return res.end(JSON.stringify({ success: false, error: e.message }));
+      }
+    });
+    return;
+  }
+
   // --- Local Docs Folder Manager (/api/docs) ---
   if (req.url.startsWith('/api/docs')) {
     const key = req.headers['x-simplibot-key'] || '';

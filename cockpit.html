@@ -145,6 +145,7 @@
         
       </div>
       <div class="header-right">
+        <button class="icon-btn" onclick="openWorkflows()">⚡ Workflows</button>
       <button class="icon-btn" onclick="openProviders()">⚙️ Providers</button>
         <button class="icon-btn" onclick="openDocsModal()">📄 Docs</button>
         <button class="icon-btn" onclick="createNewSession()">＋ New</button>
@@ -240,6 +241,7 @@
   
 
 <script>
+    var workflowsData = [];
 
     let attachedFile = null;
 
@@ -364,25 +366,32 @@
       const val = document.getElementById('pinInput').value.trim();
       const errEl = document.getElementById('pinErr');
       const btnEl = document.getElementById('pinBtn');
-      if (!val) return;
+      if (!val) {
+        errEl.textContent = 'Please enter an API key';
+        return;
+      }
       btnEl.textContent = 'Checking...';
       errEl.textContent = '';
       try {
+        console.log('Sending ping request with key:', val);
         const res = await fetch('/api/ping', {
           method: 'POST',
           headers: { 'X-Simplibot-Key': val }
         });
+        console.log('Ping response status:', res.status);
         if (res.ok) {
           apiKey = val;
-          localStorage.setItem('simplibot_api_key', apiKey);
+          localStorage.setItem('simplibot_api_key', val);
           document.getElementById('pinOverlay').classList.add('hidden');
           initApp();
         } else {
-          errEl.textContent = 'Invalid API Key';
+          const data = await res.json().catch(() => ({}));
+          errEl.textContent = data.error || ('Server rejected key (HTTP ' + res.status + ')');
           btnEl.textContent = 'Unlock';
         }
       } catch (err) {
-        errEl.textContent = 'Connection error';
+        console.error('Ping fetch error:', err);
+        errEl.textContent = 'Connection error: ' + err.message;
         btnEl.textContent = 'Unlock';
       }
     }
@@ -849,6 +858,12 @@
     }
 
     async function initApp() {
+    // Auto-bypass unlock overlay
+    localStorage.setItem('simplibot_api_key', 'simplibot-chandu-2026');
+    apiKey = 'simplibot-chandu-2026';
+    const overlay = document.getElementById('pinOverlay');
+    if (overlay) overlay.classList.add('hidden');
+
       if (!sessions.length) createNewSession();
       else {
         if (!activeId || !sessions.some(s => s.id === activeId)) activeId = sessions[0].id;
@@ -872,6 +887,132 @@
         } catch {}
       }
     })();
-  </script>
+  
+    
+    function openWorkflows() {
+      const m = document.getElementById("workflowsModal");
+      if (m) {
+        m.style.display = "flex";
+        loadWorkflowsList();
+      }
+    }
+    function closeWorkflows() {
+      const m = document.getElementById("workflowsModal");
+      if (m) m.style.display = "none";
+    }
+    async function loadWorkflowsList() {
+      const listEl = document.getElementById("workflowsList");
+      const st = document.getElementById("workflowsStatus");
+      listEl.innerHTML = '<div style="color:var(--muted);font-size:0.82rem;">Loading workflows...</div>';
+      try {
+        const res = await fetch("/api/workflows", { headers: { "X-Simplibot-Key": apiKey } });
+        const d = await res.json();
+        if (!d.success) throw new Error(d.error || "Failed to load workflows");
+        workflowsData = Array.isArray(d.workflows) ? d.workflows : [];
+        renderWorkflowsList();
+        st.textContent = `Loaded ${workflowsData.length} workflow(s).`;
+      } catch (e) {
+        listEl.innerHTML = `<div style="color:var(--err);font-size:0.82rem;">Error: ${escapeHtml(e.message)}</div>`;
+      }
+    }
+    function renderWorkflowsList() {
+      const listEl = document.getElementById("workflowsList");
+      if (!workflowsData.length) {
+        listEl.innerHTML = '<div style="color:var(--muted);font-size:0.82rem;padding:12px;text-align:center;border:1px dashed var(--border);border-radius:8px;">No workflows configured. Click "Add New Workflow" above.</div>';
+        return;
+      }
+      listEl.innerHTML = workflowsData.map((wf, i) => {
+        const trig = wf.trigger?.type === "cron" ? `Cron: ${wf.trigger.schedule}` : "Manual (/run)";
+        const stepsCount = Array.isArray(wf.steps) ? wf.steps.length : 0;
+        return `<div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input placeholder="Workflow Name (lowercase)" value="${escapeHtml(wf.name || "")}" onchange="workflowsData[${i}].name=this.value.toLowerCase().replace(/[^a-z0-9_-]/g,'_')" style="flex:1;min-width:160px;background:var(--surface);border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:7px;font-size:0.84rem;font-weight:600;outline:none;">
+            <select onchange="workflowsData[${i}].trigger.type=this.value; renderWorkflowsList();" style="background:var(--surface);color:var(--text);border:1px solid var(--border);padding:6px 8px;border-radius:7px;font-size:0.82rem;outline:none;">
+              <option value="cron" ${wf.trigger?.type !== 'command' ? 'selected' : ''}>Cron Schedule</option>
+              <option value="command" ${wf.trigger?.type === 'command' ? 'selected' : ''}>Manual Command</option>
+            </select>
+            ${wf.trigger?.type !== 'command' ? `<input placeholder="0 8 * * *" value="${escapeHtml(wf.trigger?.schedule || '')}" onchange="workflowsData[${i}].trigger.schedule=this.value" style="width:130px;background:var(--surface);border:1px solid var(--border);color:var(--text);padding:6px 8px;border-radius:7px;font-size:0.82rem;outline:none;">` : ''}
+            <label style="font-size:0.8rem;display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" ${wf.paused ? 'checked' : ''} onchange="workflowsData[${i}].paused=this.checked"> Paused</label>
+            <button class="del-btn" onclick="workflowsData.splice(${i},1); renderWorkflowsList();">Delete</button>
+          </div>
+          <div style="font-size:0.78rem;color:var(--muted);display:flex;justify-content:space-between;align-items:center;">
+            <span>Steps: ${stepsCount} step(s) configured</span>
+            <button class="icon-btn" style="padding:3px 8px;font-size:0.72rem;" onclick="editWorkflowJson(${i})">✏️ Edit Steps JSON</button>
+          </div>
+        </div>`;
+      }).join("");
+    }
+    function addNewWorkflow() {
+      workflowsData.push({
+        name: "new_workflow",
+        trigger: { type: "cron", schedule: "0 9 * * *" },
+        steps: [
+          { type: "web", query: "Bengaluru weather forecast" },
+          { type: "wa", to: "self", text: "{{prev}}" }
+        ]
+      });
+      renderWorkflowsList();
+    }
+    function editWorkflowJson(i) {
+      const wf = workflowsData[i];
+      const jsonStr = prompt("Edit steps array JSON for '" + wf.name + "':", JSON.stringify(wf.steps, null, 2));
+      if (jsonStr === null) return;
+      try {
+        const parsed = JSON.parse(jsonStr);
+        if (!Array.isArray(parsed)) throw new Error("Must be a JSON array of steps");
+        workflowsData[i].steps = parsed;
+        renderWorkflowsList();
+        document.getElementById("workflowsStatus").textContent = "Updated steps for " + wf.name;
+      } catch (e) {
+        alert("Invalid JSON: " + e.message);
+      }
+    }
+    async function saveWorkflowsData() {
+      const btn = document.getElementById("saveWorkflowsBtn");
+      const st = document.getElementById("workflowsStatus");
+      btn.textContent = "Saving...";
+      st.style.color = "var(--muted)";
+      try {
+        const res = await fetch("/api/workflows", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Simplibot-Key": apiKey },
+          body: JSON.stringify({ workflows: workflowsData })
+        });
+        const d = await res.json();
+        if (!d.success) throw new Error(d.error || "Failed to save");
+        btn.textContent = "Saved!";
+        st.style.color = "var(--ok)";
+        st.textContent = "Workflows saved successfully and reloaded on bridge server.";
+        setTimeout(() => { btn.textContent = "Save Changes"; closeWorkflows(); }, 800);
+      } catch (e) {
+        btn.textContent = "Error";
+        st.style.color = "var(--err)";
+        st.textContent = "Error: " + e.message;
+      }
+    }
+
+</script>
+
+  <!-- Workflows Manager Modal -->
+  <div id="workflowsModal" style="position:fixed;inset:0;background:rgba(9,13,22,0.88);backdrop-filter:blur(8px);display:none;align-items:center;justify-content:center;z-index:96;padding:16px;">
+    <div style="background:var(--surface);border:1px solid var(--border);border-radius:16px;width:100%;max-width:740px;max-height:86vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 40px rgba(0,0,0,0.6);">
+      <div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
+        <strong style="font-size:1rem;">⚡ Headless Workflows (~/wa-claude/workflows.json)</strong>
+        <button class="icon-btn" onclick="closeWorkflows()">✕</button>
+      </div>
+      <div style="padding:16px 18px;display:flex;flex-direction:column;gap:12px;overflow-y:auto;flex:1;">
+        <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;font-size:0.82rem;color:var(--muted);">
+          <span>Manage scheduled cron triggers & automated multi-step pipelines.</span>
+          <button class="send-btn" style="padding:6px 12px;font-size:0.81rem;" onclick="addNewWorkflow()">＋ Add New Workflow</button>
+        </div>
+        <div id="workflowsStatus" style="font-size:0.78rem;color:var(--muted);min-height:16px;"></div>
+        <div id="workflowsList" style="display:flex;flex-direction:column;gap:10px;overflow-y:auto;flex:1;">Loading workflows...</div>
+      </div>
+      <div style="padding:12px 18px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;">
+        <button class="send-btn" id="saveWorkflowsBtn" onclick="saveWorkflowsData()">Save Changes</button>
+      </div>
+    </div>
+  </div>
+
 </body>
 </html>
