@@ -2044,7 +2044,7 @@ const webServer = http.createServer(async (req, res) => {
     }
 
     let raw = '';
-    req.on('data', chunk => { raw += chunk; if (raw.length > 1e6) req.destroy(); });
+    req.on('data', chunk => { raw += chunk; if (raw.length > 25e6) req.destroy(); });
     req.on('end', async () => {
       try {
         const body = JSON.parse(raw || '{}');
@@ -2071,6 +2071,9 @@ const webServer = http.createServer(async (req, res) => {
           const filePath = path.join(testDir, safeName);
           fs.writeFileSync(filePath, buffer);
           console.log("SUCCESS: Saved chat attachment to disk ->", filePath);
+          if (att.type && att.type.startsWith("image/")) {
+            prompt += `\n![Uploaded Image](/docs/test/${safeName})\n`;
+          }
           prompt += `\n[Attached file saved locally: test/${safeName}]\n`;
         }
       } catch (err) {
@@ -2200,9 +2203,14 @@ const webServer = http.createServer(async (req, res) => {
           }
         }
 
+        let userMsg = { role: 'user', content: prompt };
+        if (typeof imageUrlForVision !== 'undefined' && imageUrlForVision) {
+          const b64 = imageUrlForVision.split(';base64,').pop();
+          if (b64) userMsg.images = [b64];
+        }
         const messages = Array.isArray(body.history) && body.history.length
-          ? [{ role: 'system', content: sysPrompt }, ...body.history.slice(-8), { role: 'user', content: prompt }]
-          : [{ role: 'system', content: sysPrompt }, { role: 'user', content: prompt }];
+          ? [{ role: 'system', content: sysPrompt }, ...body.history.slice(-8), userMsg]
+          : [{ role: 'system', content: sysPrompt }, userMsg];
 
         const llmRes = await callLLM({
           model: MODEL,

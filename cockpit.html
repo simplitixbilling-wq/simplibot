@@ -528,7 +528,7 @@
       renderSessions();
       renderMessages();
 
-      promptEl.value = ''; clearAttachment();
+      const currentAtt = attachedFile; promptEl.value = ''; clearAttachment();
       promptEl.style.height = 'auto';
       isBusy = true;
       sendBtn.disabled = true;
@@ -540,7 +540,7 @@
             'Content-Type': 'application/json',
             'X-Simplibot-Key': apiKey
           },
-          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile,
+          body: JSON.stringify({ attachment: currentAtt,
             prompt: text,
             mode: document.getElementById('mode').value,
             web: document.getElementById('web').checked,
@@ -839,7 +839,7 @@
         await fetch('/api/providers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Simplibot-Key': apiKey },
-          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, providers: providersData })
+          body: JSON.stringify({ providers: providersData })
         });
         btn.textContent = 'Saved!';
         setTimeout(() => { btn.textContent = 'Save Changes'; closeProviders(); }, 700);
