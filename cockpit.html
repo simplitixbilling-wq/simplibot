@@ -453,6 +453,44 @@
       return String(str).replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
     }
 
+    
+    function attachCodeCopyButtons() {
+      chatEl.querySelectorAll('.md pre').forEach(pre => {
+        if (pre.querySelector('.copy-code-btn')) return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'copy-code-btn';
+        btn.textContent = 'Copy';
+        btn.onclick = async () => {
+          const codeEl = pre.querySelector('code');
+          const text = codeEl ? codeEl.textContent : pre.textContent;
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+            } else {
+              throw new Error('fallback');
+            }
+          } catch {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+          }
+          btn.textContent = '✓ Copied';
+          btn.classList.add('copied');
+          setTimeout(() => {
+            btn.textContent = 'Copy';
+            btn.classList.remove('copied');
+          }, 1500);
+        };
+        pre.appendChild(btn);
+      });
+    }
+
     function renderMessages() {
       const cur = sessions.find(s => s.id === activeId);
       if (!cur || !cur.messages.length) {
@@ -480,6 +518,7 @@
         const html = window.marked ? marked.parse(m.text || '') : escapeHtml(m.text || '');
         const badge = m.meta ? `<div style="font-size:0.72rem;color:var(--muted);margin-top:6px;opacity:0.85;">⚡ ${escapeHtml(m.meta)}</div>` : ''; return `<div class="row bot"><div class="avatar">⚡</div><div class="msg md">${html}${badge}</div></div>`;
       }).join('');
+      attachCodeCopyButtons();
       chatWrap.scrollTop = chatWrap.scrollHeight;
     }
 
