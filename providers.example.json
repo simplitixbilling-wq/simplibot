@@ -1,0 +1,11 @@
+{
+  "groq": {
+    "api_key": "YOUR_GROQ_API_KEY_HERE"
+  },
+  "openrouter": {
+    "api_key": "YOUR_OPENROUTER_API_KEY_HERE"
+  },
+  "gcp": {
+    "api_key": "YOUR_GCP_API_KEY_HERE"
+  }
+}
