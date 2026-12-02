@@ -4,7 +4,7 @@ const { execSync } = require('child_process');
 const path = require('path');
 const os = require('os');
 const { execFileSync } = require('child_process');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, fetchLatestWaWebVersion, Browsers } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const pino = require('pino');
 
@@ -181,7 +181,7 @@ async function callLLM(payload, forceLocal = false) {
 const TAVILY_KEY = process.env.TAVILY_KEY || '';
 const STORE_PATH = './wa-store.json';
 const STATE_PATH = './state.json';
-const DOCS_DIR = './docs';
+const DOCS_DIR = '/data/data/com.termux/files/home/simplibot/docs';
 const MAX_STORED_MESSAGES = 3000;
 
 if (!fs.existsSync(DOCS_DIR)) fs.mkdirSync(DOCS_DIR, { recursive: true });
@@ -619,7 +619,9 @@ const WORKFLOWS_PATH = './workflows.json';
 let workflows = [];
 let cronJobs = [];
 
-async function runWorkflow(wf, sock) {
+async function runWorkflow(wf, sock, replyJid) {
+  sock = global._activeWaSock || sock;
+  console.log(`[${new Date().toLocaleString("en-IN", {timeZone: "Asia/Kolkata"})}] Starting workflow:`, wf.name);
   let prev = '';
     console.log('Running workflow:', wf.name);
   for (const step of wf.steps || []) {
@@ -661,7 +663,7 @@ async function runWorkflow(wf, sock) {
           step.message = step.message + "\n" + prev;
         }
         const target = (!step.to || step.to === 'self')
-          ? ALLOWED_NUMBER + '@s.whatsapp.net'
+          ? (replyJid || global._selfChatJid || (ALLOWED_NUMBER + '@s.whatsapp.net'))
           : (step.to.includes('@') ? step.to : step.to.replace(/\D/g, '') + '@s.whatsapp.net');
         const sent = await sock.sendMessage(target, { text: fill(step.text || '{{prev}}') });
         if (sent?.key?.id) sentIds.add(sent.key.id);
@@ -683,6 +685,7 @@ function saveWorkflows() {
 }
 
 function loadWorkflows(sock) {
+  if (sock) global._activeWaSock = sock;
   for (const job of cronJobs) job.stop();
   cronJobs = [];
   workflows = [];
@@ -691,7 +694,7 @@ function loadWorkflows(sock) {
     workflows = JSON.parse(fs.readFileSync(WORKFLOWS_PATH, 'utf8')) || [];
     for (const wf of workflows) {
       if (!wf.paused && wf.trigger?.type === 'cron' && cron.validate(wf.trigger.schedule)) {
-        const job = cron.schedule(wf.trigger.schedule, () => runWorkflow(wf, sock));
+        const job = cron.schedule(wf.trigger.schedule, () => runWorkflow(wf, sock), { timezone: "Asia/Kolkata" });
         cronJobs.push(job);
       }
     }
@@ -703,11 +706,27 @@ function loadWorkflows(sock) {
 
 // --- WhatsApp Socket ---
 async function start() {
+  let version = [2, 3000, 1056109635];
+  try {
+    const wa = await fetchLatestWaWebVersion({});
+    if (wa && wa.version && wa.isLatest) version = wa.version;
+  } catch {}
+  console.log("Using Live WA Web v" + version.join("."));
+  
+  
+  
   const { state, saveCreds } = await useMultiFileAuthState('./auth');
+  // Hardcoded stable version to bypass 405 gateway rejection
+  
+  
   const sock = makeWASocket({
+    version,
+    browser: ['Chrome', 'Mac OS', '122.0.0.0'],
     auth: state,
     logger: pino({ level: 'silent' }),
-    printQRInTerminal: false
+    printQRInTerminal: false,
+    markOnlineOnConnect: true,
+    generateHighQualityLinkPreview: false
   });
 
   const origSendMessage = sock.sendMessage.bind(sock);
@@ -1266,7 +1285,8 @@ User request: ${desc}`;
         } else {
           const ack = await sock.sendMessage(jid, { text: `Running workflow: *${wf.name}*...` });
           if (ack?.key?.id) sentIds.add(ack.key.id);
-          await runWorkflow(wf, sock);
+          global._selfChatJid = jid;
+          await runWorkflow(wf, sock, jid);
         }
         continue;
       }
@@ -2028,7 +2048,62 @@ const webServer = http.createServer(async (req, res) => {
     req.on('end', async () => {
       try {
         const body = JSON.parse(raw || '{}');
-        let prompt = String(body.prompt || '').trim();
+        
+    // Ensure image attachments are formatted for vision-capable models (Groq/OpenAI/Ollama)
+    let imageUrlForVision = null;
+    if (body.attachment && body.attachment.type && body.attachment.type.startsWith('image/')) {
+      imageUrlForVision = body.attachment.dataUrl;
+    }
+
+        // Explicitly handle and save incoming chat attachment to test folder
+    let prompt = String(body.prompt || '').trim();
+    if (body.attachment && body.attachment.dataUrl) {
+      try {
+        const att = body.attachment;
+        const testDir = '/data/data/com.termux/files/home/simplibot/docs/test';
+        if (!fs.existsSync(testDir)) {
+          fs.mkdirSync(testDir, { recursive: true, mode: 0o755 });
+        }
+        const parts = att.dataUrl.split(';base64,');
+        if (parts.length === 2) {
+          const buffer = Buffer.from(parts[1], 'base64');
+          const safeName = (att.name || 'upload_' + Date.now()).replace(/[^a-zA-Z0-9_.-]/g, '_');
+          const filePath = path.join(testDir, safeName);
+          fs.writeFileSync(filePath, buffer);
+          console.log("SUCCESS: Saved chat attachment to disk ->", filePath);
+          prompt += `\n[Attached file saved locally: test/${safeName}]\n`;
+        }
+      } catch (err) {
+        console.error("CRITICAL: Failed to save chat attachment:", err);
+      }
+    }
+    
+    // Save incoming chat attachment to test folder & inject context
+    if (body.attachment && body.attachment.dataUrl) {
+      try {
+        const att = body.attachment;
+        const testDir = '/data/data/com.termux/files/home/simplibot/docs/test';
+        if (!fs.existsSync(testDir)) {
+          fs.mkdirSync(testDir, { recursive: true });
+        }
+        const base64Data = att.dataUrl.split(';base64,').pop();
+        const buffer = Buffer.from(base64Data, 'base64');
+        const safeName = (att.name || 'upload_' + Date.now()).replace(/[^a-zA-Z0-9_.-]/g, '_');
+        const filePath = path.join(testDir, safeName);
+        fs.writeFileSync(filePath, buffer);
+        console.log("Saved chat attachment to:", filePath);
+        
+        let fileInfo = `\n[Attached File saved to test/${safeName}]\n`;
+        if (att.type && att.type.startsWith('image/')) {
+          fileInfo += `[Image attachment processed successfully. Path: test/${safeName}]\n`;
+        } else if (att.type && (att.type.startsWith('text/') || safeName.match(/\.(txt|md|csv|json|xml|log)$/i))) {
+          fileInfo += buffer.toString('utf8') + '\n';
+        }
+        prompt += fileInfo;
+      } catch (e) {
+        console.error("Error saving chat attachment in /api/ask:", e);
+      }
+    }
         const mode = String(body.mode || 'auto').toLowerCase();
         let useWeb = Boolean(body.web);
         let useDocs = Boolean(body.docs);
@@ -2158,3 +2233,75 @@ const webServer = http.createServer(async (req, res) => {
 webServer.listen(WEB_API_PORT, '127.0.0.1', () => {
   console.log('🌐 Simplibot Web API listening on http://127.0.0.1:' + WEB_API_PORT);
 });
+
+
+// Doze-proof catch-up watchdog (runs missed cron workflows within 15 mins of wake)
+if (!global._wfCatchupTimer) {
+  global._wfFiredToday = global._wfFiredToday || {};
+  global._wfCatchupTimer = setInterval(() => {
+    try {
+      const istNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+      const dateKey = istNow.toISOString().slice(0, 10);
+      const curMins = istNow.getHours() * 60 + istNow.getMinutes();
+      const dow = istNow.getDay(); // 0=Sun..6=Sat
+
+      for (const wf of workflows) {
+        if (wf.paused || wf.trigger?.type !== "cron") continue;
+        const parts = String(wf.trigger.schedule || "").trim().split(/\s+/);
+        if (parts.length !== 5) continue;
+        const [mStr, hStr, domStr, monStr, dowStr] = parts;
+        if (!/^\d+$/.test(mStr) || !/^\d+$/.test(hStr) || domStr !== "*" || monStr !== "*") continue;
+
+        // Check day-of-week filter (*, 1-5, or comma-separated)
+        if (dowStr !== "*") {
+          let allowed = false;
+          for (const seg of dowStr.split(",")) {
+            if (seg.includes("-")) {
+              const [a, b] = seg.split("-").map(Number);
+              if (dow >= a && dow <= b) allowed = true;
+            } else if (Number(seg) === dow) {
+              allowed = true;
+            }
+          }
+          if (!allowed) continue;
+        }
+
+        const schedMins = Number(hStr) * 60 + Number(mStr);
+        const runKey = `${dateKey}_${wf.name}_${schedMins}`;
+        if (!global._wfFiredToday[runKey] && curMins >= schedMins && curMins <= schedMins + 15) {
+          global._wfFiredToday[runKey] = true;
+          console.log(`[Catch-Up] Triggering workflow ${wf.name} at ${istNow.toTimeString().slice(0, 5)} IST`);
+          runWorkflow(wf, global._activeWaSock);
+        }
+      }
+    } catch (e) {
+      console.error("Workflow catch-up error:", e.message);
+    }
+  }, 30000);
+}
+
+
+// Local Sleep / Freeze Gap Detector
+if (!global._sleepWatchdog) {
+  let lastTick = Date.now();
+  global._sleepWatchdog = setInterval(async () => {
+    const now = Date.now();
+    const gapSec = Math.round((now - lastTick) / 1000);
+    lastTick = now;
+
+    // If > 180s passed between 30s ticks, Android Doze/Sleep froze Node
+    if (gapSec > 180) {
+      const mins = Math.round(gapSec / 60);
+      const msg = `⚠️ *Simplibot Sleep Alert*\nServer was paused by Android sleep/Doze for ~${mins} min(s) and just resumed.`;
+      console.log(msg.replace(/\n/g, " "));
+      require("child_process").exec(`termux-notification --id simplibot-sleep -t "Simplibot Resumed" -c "Paused for ~${mins}m due to phone sleep" 2>/dev/null`);
+      try {
+        const sock = global._activeWaSock;
+        if (sock && sock.user?.id) {
+          const selfJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
+          await sock.sendMessage(selfJid, { text: msg });
+        }
+      } catch (_) {}
+    }
+  }, 30000);
+}

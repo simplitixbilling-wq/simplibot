@@ -173,9 +173,15 @@
 
     <!-- Message Composer -->
     <div class="composer-outer">
+      <div id="attachPreview" style="display:none;max-width:860px;margin:0 auto 8px;padding:7px 12px;background:var(--surface);border:1px solid var(--border);border-radius:11px;font-size:0.82rem;align-items:center;justify-content:space-between;gap:8px;">
+        <span id="attachName" style="color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        <button type="button" class="del-btn" onclick="clearAttachment()">✕</button>
+      </div>
       <form id="form" class="composer">
+        <input type="file" id="chatFileInput" accept="image/*,.pdf,.txt,.md,.csv,.json,.xml,.log" style="display:none;" onchange="handleChatFile(this.files[0])">
+        <button type="button" id="attachBtn" class="mic-btn" onclick="document.getElementById('chatFileInput').click()" title="Attach Image or Document">📎</button>
         <button type="button" id="micBtn" class="mic-btn" onclick="toggleVoice()" title="Voice Dictation">🎤</button>
-        <textarea id="prompt" rows="1" placeholder="Ask Simplibot anything..." required></textarea>
+        <textarea id="prompt" rows="1" placeholder="Ask Simplibot anything or paste/attach a file..." required></textarea>
         <button id="sendBtn" class="send-btn" type="submit">Send</button>
       </form>
     </div>
@@ -234,6 +240,45 @@
   
 
 <script>
+
+    let attachedFile = null;
+
+    function handleChatFile(file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        attachedFile = {
+          name: file.name,
+          type: file.type || 'application/octet-stream',
+          dataUrl: reader.result
+        };
+        const preview = document.getElementById('attachName');
+        if (preview) preview.textContent = `📎 ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+        const box = document.getElementById('attachPreview');
+        if (box) box.style.display = 'flex';
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function clearAttachment() {
+      attachedFile = null;
+      const inp = document.getElementById('chatFileInput');
+      if (inp) inp.value = '';
+      const prev = document.getElementById('attachPreview');
+      if (prev) prev.style.display = 'none';
+    }
+
+    // Allow pasting images directly into the prompt box
+    document.getElementById('prompt').addEventListener('paste', (e) => {
+      const items = (e.clipboardData || e.originalEvent.clipboardData).items;
+      for (const item of items) {
+        if (item.kind === 'file') {
+          handleChatFile(item.getAsFile());
+          break;
+        }
+      }
+    });
+
 
     window.currentDocsDir = window.currentDocsDir || "";
     function openDocsModal() {
@@ -483,7 +528,7 @@
       renderSessions();
       renderMessages();
 
-      promptEl.value = '';
+      promptEl.value = ''; clearAttachment();
       promptEl.style.height = 'auto';
       isBusy = true;
       sendBtn.disabled = true;
@@ -495,7 +540,7 @@
             'Content-Type': 'application/json',
             'X-Simplibot-Key': apiKey
           },
-          body: JSON.stringify({
+          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile,
             prompt: text,
             mode: document.getElementById('mode').value,
             web: document.getElementById('web').checked,
@@ -599,7 +644,7 @@
       const res = await fetch("/api/docs/mkdir", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Simplibot-Key": apiKey },
-        body: JSON.stringify({ dir: currentDocsDir, folder })
+        body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, dir: currentDocsDir, folder })
       });
       const d = await res.json();
       if (d.success) { inp.value = ""; st.textContent = "Folder created."; loadDocsList(currentDocsDir); }
@@ -620,7 +665,7 @@
         const res = await fetch("/api/docs/upload", {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Simplibot-Key": apiKey },
-          body: JSON.stringify({ dir: currentDocsDir, filename: file.name, base64 })
+          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, dir: currentDocsDir, filename: file.name, base64 })
         });
         const d = await res.json();
         if (!d.success) { st.style.color = "var(--err)"; st.textContent = `Failed ${file.name}: ${d.error}`; return; }
@@ -635,7 +680,7 @@
       await fetch("/api/docs/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Simplibot-Key": apiKey },
-        body: JSON.stringify({ dir: currentDocsDir, name })
+        body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, dir: currentDocsDir, name })
       });
       loadDocsList(currentDocsDir);
     }
@@ -712,7 +757,7 @@
         const res = await fetch("/api/providers/test", {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Simplibot-Key": apiKey },
-          body: JSON.stringify({ id: p.id, name: p.name, url: p.url || p.baseUrl || "", key: p.key || "", defaultModel: p.defaultModel || "" })
+          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, id: p.id, name: p.name, url: p.url || p.baseUrl || "", key: p.key || "", defaultModel: p.defaultModel || "" })
         });
         const d = await res.json();
         if (d.success) {
@@ -737,7 +782,7 @@
         const res = await fetch("/api/providers/quota", {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Simplibot-Key": apiKey },
-          body: JSON.stringify({ id: p.id, name: p.name, url: p.url || p.baseUrl || "", key: p.key || "", defaultModel: p.defaultModel || "" })
+          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, id: p.id, name: p.name, url: p.url || p.baseUrl || "", key: p.key || "", defaultModel: p.defaultModel || "" })
         });
         const d = await res.json();
         if (d.success) {
@@ -794,7 +839,7 @@
         await fetch('/api/providers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Simplibot-Key': apiKey },
-          body: JSON.stringify({ providers: providersData })
+          body: JSON.stringify({ attachment: attachedFile, attachment: attachedFile, providers: providersData })
         });
         btn.textContent = 'Saved!';
         setTimeout(() => { btn.textContent = 'Save Changes'; closeProviders(); }, 700);
