@@ -2451,3 +2451,13 @@ if (!global._sleepWatchdog) {
     }
   }, 30000);
 }
+
+
+// --- Graceful Shutdown Handler ---
+function gracefulExit() {
+  console.log('Shutting down Simplibot cleanly...');
+  try { if (global._activeWaSock) global._activeWaSock.end(undefined); } catch {}
+  setTimeout(() => process.exit(0), 500);
+}
+process.on('SIGINT', gracefulExit);
+process.on('SIGTERM', gracefulExit);
