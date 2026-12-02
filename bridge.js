@@ -2084,6 +2084,7 @@ const webServer = http.createServer(async (req, res) => {
   }
 
   if (req.url === '/api/ask' && req.method === 'POST') {
+
     const key = req.headers['x-simplibot-key'] || '';
     if (key !== WEB_API_KEY) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -2163,6 +2164,96 @@ const webServer = http.createServer(async (req, res) => {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           return res.end(JSON.stringify({ error: 'Empty prompt' }));
         }
+
+        
+     // --- Shared Command Dispatcher for WhatsApp & Web Cockpit ---
+     let cmdReply = null;
+     const trimmedPrompt = prompt.trim();
+
+     if (/^\/status$/i.test(trimmedPrompt)) {
+       cmdReply = getPhoneStatus();
+     } else if (/^\/workflows$/i.test(trimmedPrompt)) {
+       cmdReply = '*Configured Workflows*\n' + (workflows.length
+         ? workflows.map((w) => `• *${w.name}*${w.paused ? ' [PAUSED]' : ''} — ${w.trigger?.type === 'cron' ? 'cron (' + w.trigger.schedule + ')' : 'manual (/run ' + w.name + ')'}`).join('\n')
+         : 'No workflows configured in workflows.json.');
+     } else if (/^\/reload$/i.test(trimmedPrompt)) {
+       loadWorkflows(global._activeWaSock);
+       cmdReply = `Reloaded workflows.json (${workflows.length} total, ${cronJobs.length} scheduled).`;
+     } else if (/^\/run\b/i.test(trimmedPrompt)) {
+       const name = trimmedPrompt.replace(/^\/run\s*/i, '').trim().toLowerCase();
+       const wf = workflows.find((w) => w.name.toLowerCase() === name);
+       if (!wf) {
+         cmdReply = `Workflow "${name}" not found.`;
+       } else {
+         const result = await runWorkflow(wf, global._activeWaSock);
+         cmdReply = `Executed workflow *${wf.name}*\n\nResult:\n${result}`;
+       }
+     } else if (/^\/ai(?:\s+(auto|cloud|local))?$/i.test(trimmedPrompt)) {
+       const m = trimmedPrompt.match(/^\/ai(?:\s+(auto|cloud|local))?$/i);
+       if (m && m[1]) aiMode = m[1].toLowerCase();
+       const chainNames = getCloudChain().map(c => c.name).join(" -> ");
+       const activeBrain = (aiMode !== "local" && chainNames)
+         ? `${chainNames} -> Local Ollama (${MODEL})`
+         : `Local Offline Ollama (${MODEL})`;
+       cmdReply = `🧠 *AI Mode:* ${aiMode.toUpperCase()}\n*Active Brain:* ${activeBrain}\n*Last Reply By:* ${lastUsedBrain}`;
+     } else if (/^\/model(?:\s+(.+))?$/i.test(trimmedPrompt)) {
+       const m = trimmedPrompt.match(/^\/model(?:\s+(.+))?$/i);
+       const arg = m && m[1] ? m[1].trim() : "";
+       if (arg) customModelOverride = arg === "auto" ? "" : arg;
+       const activeModels = customModelOverride || Object.values(cachedModels).join(", ") || "auto (Groq -> OpenRouter)";
+       cmdReply = `🤖 *Cloud Model:* ${activeModels}\n*Local Fallback:* ${MODEL}`;
+     } else if (/^\/notify\b/i.test(trimmedPrompt)) {
+       const arg = trimmedPrompt.replace(/^\/notify\s*/i, '').trim();
+       if (!arg) {
+         cmdReply = '🔔 Mobile push notifications (ntfy topic: *' + NTFY_TOPIC + '*) are currently *' + (notifyEnabled ? 'ON ✅' : 'OFF ❌') + '*\nUse /notify on, /notify off, or /notify test.';
+       } else if (/^(on|enable|true)$/i.test(arg)) {
+         notifyEnabled = true;
+         cmdReply = '🔔 Mobile push notifications turned *ON*.';
+       } else if (/^(off|disable|false)$/i.test(arg)) {
+         notifyEnabled = false;
+         cmdReply = '🔕 Mobile push notifications turned *OFF*.';
+       } else if (/^test$/i.test(arg)) {
+         const prev = notifyEnabled;
+         notifyEnabled = true;
+         await pushNtfy('Simplibot Test', 'Push notifications are working!', 'high', 'white_check_mark');
+         notifyEnabled = prev;
+         cmdReply = '🔔 Sent test notification!';
+       } else {
+         await pushNtfy('Simplibot Alert', arg, 'high', 'bell');
+         cmdReply = '🔔 Pushed alert: "' + arg + '"';
+       }
+     } else if (/^\/docs$/i.test(trimmedPrompt)) {
+       const files = getAllDocFiles(DOCS_DIR).map((f) => f.rel);
+       cmdReply = files.length
+         ? `Active folder: ${activeFolder || 'root'}\n\nUploaded files:\n- ` + files.join('\n- ')
+         : 'No files in ~/simplibot/docs yet.';
+     } else if (/^\/folder\b/i.test(trimmedPrompt)) {
+       const arg = trimmedPrompt.replace(/^\/folder\s*/i, '').trim().replace(/[^\w\-]/g, '');
+       if (!arg) {
+         const folders = fs.readdirSync(DOCS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+         cmdReply = `Active upload folder: ${activeFolder || 'root (docs/)'}\nFolders: ${folders.length ? folders.join(', ') : '(none)'}`;
+       } else if (/^root$/i.test(arg)) {
+         activeFolder = '';
+         saveState();
+         cmdReply = 'Switched upload folder back to root (docs/).';
+       } else {
+         const dirPath = path.join(DOCS_DIR, arg);
+         if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
+         activeFolder = arg;
+         saveState();
+         cmdReply = `Active folder set to: docs/${activeFolder}/`;
+       }
+     } else if (/^\/(clear|reset)$/i.test(trimmedPrompt)) {
+       history = [];
+       lastTopic = '';
+       saveHistory();
+       cmdReply = 'Chat memory cleared. Starting fresh!';
+     }
+
+     if (cmdReply) {
+       res.writeHead(200, { 'Content-Type': 'application/json' });
+       return res.end(JSON.stringify({ reply: cmdReply, brain: 'System Command', toolsUsed: ['⚙️ Cmd'] }));
+     }
 
         // 1. Direct TV Remote Commands (/tv, /vol, /mute, /unmute, /home)
         const tvMatch = prompt.match(/^(\/(?:tv|vol|mute|unmute|home))(?:\s+(.*))?$/i);
