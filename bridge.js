@@ -2445,11 +2445,41 @@ if (!global._sleepWatchdog) {
         const sock = global._activeWaSock;
         if (sock && sock.user?.id) {
           const selfJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
-          await sock.sendMessage(selfJid, { text: msg });
+          // await sock.sendMessage(selfJid, { text: msg }); // muted sleep spam
         }
       } catch (_) {}
     }
   }, 30000);
+
+  // Low Battery WhatsApp Alert (< 20% while unplugged)
+  if (!global._batteryWatchdog) {
+    let lowBatNotified = false;
+    const checkBattery = () => {
+      require("child_process").exec("termux-battery-status", async (err, stdout) => {
+        if (err || !stdout) return;
+        try {
+          const bat = JSON.parse(stdout);
+          const pct = Number(bat.percentage);
+          const unplugged = bat.plugged === "UNPLUGGED";
+
+          if (unplugged && pct < 20 && !lowBatNotified) {
+            const sock = global._activeWaSock;
+            if (sock && sock.user?.id) {
+              const selfJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
+              const alertMsg = `🔋 *Low Battery Alert (${pct}%)*\nPhone is unplugged and below 20%. Plug in charger soon to keep Simplibot online.`;
+              await sock.sendMessage(selfJid, { text: alertMsg });
+              lowBatNotified = true;
+              console.log(`[Battery] Sent low battery WhatsApp alert at ${pct}%`);
+            }
+          } else if (!unplugged || pct >= 25) {
+            lowBatNotified = false;
+          }
+        } catch (e) {}
+      });
+    };
+    setTimeout(checkBattery, 15000);
+    global._batteryWatchdog = setInterval(checkBattery, 5 * 60 * 1000);
+  }
 }
 
 
