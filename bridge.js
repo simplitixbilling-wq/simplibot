@@ -1,3 +1,6 @@
+process.on('unhandledRejection', (err) => {
+  console.error('[Guard] Unhandled rejection (kept alive):', err?.message || err);
+});
 const fs = require('fs');
 const cron = require('node-cron');
 const { execSync } = require('child_process');
@@ -723,7 +726,7 @@ async function start() {
     version,
     browser: ['Chrome', 'Mac OS', '122.0.0.0'],
     auth: state,
-    logger: pino({ level: 'silent' }),
+    logger: pino({ level: 'warn' }),
     printQRInTerminal: false,
     markOnlineOnConnect: true,
     generateHighQualityLinkPreview: false
@@ -822,18 +825,33 @@ async function start() {
       loadWorkflows(sock);
       console.log(`Simplibot connected (Gemma 4 E2B + Vision + Voice + Tavily + WA Search + Docs + Auto-Reply + Maps | ${store.messages.length} msgs indexed)`);
       if (!global.batteryInterval) {
-        global.batteryInterval = setInterval(async () => {
+        const testFlag = '/data/data/com.termux/files/home/wa-claude/.test_bat';
+        const runBatteryCheck = async () => {
           const bat = getBatteryInfo();
           if (!bat) return;
-          if (bat.percentage <= 20 && bat.status === 'DISCHARGING' && !lowBatteryAlertSent) {
-            lowBatteryAlertSent = true;
-            const selfJid = ALLOWED_NUMBER + '@s.whatsapp.net';
-            const sent = await sock.sendMessage(selfJid, { text: `⚠️ *Low Battery Alert:* Server phone is at ${bat.percentage}%. Please plug in the charger.` });
-            if (sent?.key?.id) sentIds.add(sent.key.id);
-          } else if (bat.percentage > 25 || bat.status === 'CHARGING') {
+          const isTest = require('fs').existsSync(testFlag);
+          if (isTest) { try { require('fs').unlinkSync(testFlag); } catch {} }
+          const unplugged = bat.plugged === 'UNPLUGGED';
+          if ((isTest || (unplugged && bat.percentage < 20)) && !lowBatteryAlertSent) {
+            const activeSock = global._activeWaSock || sock;
+            if (!activeSock) return;
+            try {
+              const selfJid = '207975369203957@lid';
+              const sent = await activeSock.sendMessage(selfJid, {
+                text: `🔋 *Low Battery Alert (${bat.percentage}%):* Phone is unplugged and below 20%. Please plug in the charger.`
+              });
+              if (sent?.key?.id) sentIds.add(sent.key.id);
+              lowBatteryAlertSent = true;
+              console.log(`[Battery] Sent WhatsApp alert at ${bat.percentage}%`);
+            } catch (e) {
+              console.error('[Battery] Send failed (will retry next cycle):', e?.message || e);
+            }
+          } else if (!unplugged || bat.percentage >= 25) {
             lowBatteryAlertSent = false;
           }
-        }, 15 * 60 * 1000);
+        };
+        setTimeout(runBatteryCheck, 15000);
+        global.batteryInterval = setInterval(runBatteryCheck, 5 * 60 * 1000);
       }
     }
   });
@@ -854,7 +872,8 @@ async function start() {
       const myLid = sock.user?.lid ? sock.user.lid.split(':')[0].split('@')[0] : '';
       const isSelfChat =
         jid.startsWith(ALLOWED_NUMBER + '@') ||
-        (myLid && jid.startsWith(myLid + '@'));
+        (myLid && jid.startsWith(myLid + '@')) ||
+        jid === '207975369203957@lid';
 
       let text = extractText(msg);
       const hasMedia = !!(msg.message.imageMessage || msg.message.audioMessage || msg.message.documentMessage || msg.message.documentWithCaptionMessage);
@@ -2451,35 +2470,6 @@ if (!global._sleepWatchdog) {
     }
   }, 30000);
 
-  // Low Battery WhatsApp Alert (< 20% while unplugged)
-  if (!global._batteryWatchdog) {
-    let lowBatNotified = false;
-    const checkBattery = () => {
-      require("child_process").exec("termux-battery-status", async (err, stdout) => {
-        if (err || !stdout) return;
-        try {
-          const bat = JSON.parse(stdout);
-          const pct = Number(bat.percentage);
-          const unplugged = bat.plugged === "UNPLUGGED";
-
-          if (unplugged && pct < 20 && !lowBatNotified) {
-            const sock = global._activeWaSock;
-            if (sock && sock.user?.id) {
-              const selfJid = sock.user.id.split(":")[0] + "@s.whatsapp.net";
-              const alertMsg = `🔋 *Low Battery Alert (${pct}%)*\nPhone is unplugged and below 20%. Plug in charger soon to keep Simplibot online.`;
-              await sock.sendMessage(selfJid, { text: alertMsg });
-              lowBatNotified = true;
-              console.log(`[Battery] Sent low battery WhatsApp alert at ${pct}%`);
-            }
-          } else if (!unplugged || pct >= 25) {
-            lowBatNotified = false;
-          }
-        } catch (e) {}
-      });
-    };
-    setTimeout(checkBattery, 15000);
-    global._batteryWatchdog = setInterval(checkBattery, 5 * 60 * 1000);
-  }
 }
 
 
