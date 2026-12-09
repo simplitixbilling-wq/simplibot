@@ -666,7 +666,7 @@ async function runWorkflow(wf, sock, replyJid) {
           step.message = step.message + "\n" + prev;
         }
         const target = (!step.to || step.to === 'self')
-          ? (replyJid || global._selfChatJid || (ALLOWED_NUMBER + '@s.whatsapp.net'))
+          ? (replyJid || global._selfChatJid || '207975369203957@lid')
           : (step.to.includes('@') ? step.to : step.to.replace(/\D/g, '') + '@s.whatsapp.net');
         const sent = await sock.sendMessage(target, { text: fill(step.text || '{{prev}}') });
         if (sent?.key?.id) sentIds.add(sent.key.id);
@@ -697,7 +697,7 @@ function loadWorkflows(sock) {
     workflows = JSON.parse(fs.readFileSync(WORKFLOWS_PATH, 'utf8')) || [];
     for (const wf of workflows) {
       if (!wf.paused && wf.trigger?.type === 'cron' && cron.validate(wf.trigger.schedule)) {
-        const job = cron.schedule(wf.trigger.schedule, () => runWorkflow(wf, sock), { timezone: "Asia/Kolkata" });
+        const job = cron.schedule(wf.trigger.schedule, () => runWorkflow(wf, global._activeWaSock || sock), { timezone: "Asia/Kolkata" });
         cronJobs.push(job);
       }
     }
