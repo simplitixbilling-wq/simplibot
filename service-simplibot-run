@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/sh
+rm -f ~/wa-claude/auth/session-*.json ~/wa-claude/auth/sender-key-*.json
+set -a; . /data/data/com.termux/files/home/wa-claude/.env; set +a
+termux-wake-lock 2>/dev/null || true
+exec 2>&1
+cd /data/data/com.termux/files/home/wa-claude || exit 1
+exec node bridge.js

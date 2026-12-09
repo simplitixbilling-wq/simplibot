@@ -49,7 +49,7 @@
     ]
   },
   {
-    "name": "weekday_morning_route_notification",
+    "name": "h2o",
     "trigger": {
       "type": "cron",
       "schedule": "0 10 * * 1-5"
@@ -68,7 +68,7 @@
     ]
   },
   {
-    "name": "send_google_map_route",
+    "name": "o2h",
     "trigger": {
       "type": "cron",
       "schedule": "0 18 * * 1-5"
@@ -83,6 +83,43 @@
         "to": "self",
         "text": "{{prev}}",
         "message": "{{prev}}"
+      }
+    ]
+  },
+  {
+    "name": "test",
+    "trigger": {
+      "type": "command",
+      "schedule": "0 9 * * *"
+    },
+    "steps": [
+      {
+        "type": "web",
+        "query": "Bengaluru weather forecast today temperature rain"
+      },
+      {
+        "type": "web",
+        "append": true,
+        "query": "Vijay Karnataka newspaper headlines today top stories"
+      },
+      {
+        "type": "web",
+        "append": true,
+        "query": "India national news headlines today"
+      },
+      {
+        "type": "web",
+        "append": true,
+        "query": "latest Indian cinema movie news and India sports cricket headlines today"
+      },
+      {
+        "type": "ai",
+        "prompt": "Create a crisp morning briefing from the info below using these exact 5 headings (1-2 short bullets each):\n1. 🌤️ Bengaluru Weather\n2. 📰 Vijay Karnataka Headlines\n3. 🇮🇳 India News\n4. 🎬 Movies\n5. 🏏 Sports\n\nInfo:\n{{prev}}"
+      },
+      {
+        "type": "wa",
+        "to": "self",
+        "text": "☀️ *Morning Briefing*\n\n{{prev}}"
       }
     ]
   }
