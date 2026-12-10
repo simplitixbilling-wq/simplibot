@@ -1,0 +1,2 @@
+#!/data/data/com.termux/files/usr/bin/sh
+exec python3 -u /data/data/com.termux/files/home/wa-claude/tunnel_sync.py 2>&1
