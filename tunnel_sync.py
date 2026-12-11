@@ -11,7 +11,6 @@ if os.path.exists(env_path):
 
 GAS_URL = env.get("GAS_WEBHOOK_URL", "https://script.google.com/macros/s/AKfycbxiUvwaEbyxtM-eMSUJmnDOVMPiMGt7WfcexcfWKzQ22IcKZx-yaUb1w4jEdeCtAFMr/exec")
 API_KEY = env.get("SIMPLIBOT_API_KEY") or env.get("SIMPLIBOT_WEB_KEY") or "simplibot-chandu-2026"
-NTFY_TOPIC = env.get("NTFY_TOPIC", "")
 
 last_url = ""
 proc = None
@@ -70,11 +69,5 @@ for line in proc.stdout:
             f.write(last_url + "\n")
         time.sleep(5)
         sync_gas(last_url)
-        if NTFY_TOPIC:
-            try:
-                req = urllib.request.Request(f"https://ntfy.sh/{NTFY_TOPIC}", data=f"Simplibot online: {last_url}".encode())
-                urllib.request.urlopen(req, timeout=10)
-            except Exception:
-                pass
 
 proc.wait()
