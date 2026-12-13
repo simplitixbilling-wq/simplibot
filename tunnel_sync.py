@@ -1,4 +1,4 @@
-import subprocess, re, os, time, urllib.request, json, threading
+import subprocess, re, os, time, urllib.request, urllib.error, json, threading
 
 base_dir = os.path.dirname(os.path.abspath(__file__))
 env = {}
@@ -39,11 +39,17 @@ def watchdog():
         if not last_url:
             continue
         try:
-            req = urllib.request.Request(last_url, method="HEAD")
+            req = urllib.request.Request(last_url + "/health", method="GET")
             with urllib.request.urlopen(req, timeout=12) as r:
                 if r.status < 500:
                     fails = 0
                     continue
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                fails = 0
+                continue
+            fails += 1
+            print(f"[Watchdog] Health check failed ({fails}/2) for {last_url}: HTTP {e.code}", flush=True)
         except Exception as e:
             fails += 1
             print(f"[Watchdog] Health check failed ({fails}/2) for {last_url}: {e}", flush=True)
@@ -56,7 +62,7 @@ def watchdog():
 threading.Thread(target=watchdog, daemon=True).start()
 
 proc = subprocess.Popen(
-    ["cloudflared", "tunnel", "--url", "http://127.0.0.1:3000"],
+    ["cloudflared", "tunnel", "--protocol", "http2", "--url", "http://127.0.0.1:3000"],
     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
 )
 
