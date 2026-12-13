@@ -1779,6 +1779,37 @@ const webServer = http.createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ ok: true }));
   }
+  if (reqPath === "/api/sessions") {
+    const key = req.headers["x-simplibot-key"] || "";
+    if (key !== WEB_API_KEY) { res.writeHead(401, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ error: "Unauthorized" })); }
+    const sessFile = path.join(__dirname, "web_sessions.json");
+    if (req.method === "GET") {
+      try {
+        const raw = fs.existsSync(sessFile) ? fs.readFileSync(sessFile, "utf8") : '{"sessions":[],"activeId":null}';
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(raw);
+      } catch (e) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end('{"sessions":[],"activeId":null}');
+      }
+    }
+    if (req.method === "POST") {
+      let body = "";
+      req.on("data", c => { body += c; if (body.length > 5e6) req.destroy(); });
+      req.on("end", () => {
+        try {
+          const parsed = JSON.parse(body);
+          fs.writeFileSync(sessFile, JSON.stringify({ sessions: parsed.sessions || [], activeId: parsed.activeId || null }));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ ok: true }));
+        } catch (e) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ error: e.message }));
+        }
+      });
+      return;
+    }
+  }
   if (reqPath === "/health" && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok: true, brain: typeof lastUsedBrain !== 'undefined' ? lastUsedBrain : MODEL, uptimeSec: Math.round(process.uptime()) }));

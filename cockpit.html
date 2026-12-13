@@ -409,9 +409,19 @@
       document.getElementById('backdrop').classList.toggle('show', open);
     }
 
+    let _syncTimer = null;
     function saveSessions() {
       localStorage.setItem('simplibot_sessions', JSON.stringify(sessions));
       if (activeId) localStorage.setItem('simplibot_active_id', activeId);
+      if (!apiKey) return;
+      clearTimeout(_syncTimer);
+      _syncTimer = setTimeout(() => {
+        fetch('/api/sessions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Simplibot-Key': apiKey },
+          body: JSON.stringify({ sessions, activeId })
+        }).catch(() => {});
+      }, 400);
     }
 
     function createNewSession() {
@@ -903,13 +913,27 @@
     const overlay = document.getElementById('pinOverlay');
     if (overlay) overlay.classList.add('hidden');
 
-      if (!sessions.length) createNewSession();
-      else {
-        if (!activeId || !sessions.some(s => s.id === activeId)) activeId = sessions[0].id;
-        renderSessions();
-        renderMessages();
-      }
-      pingServer();
+      (async () => {
+        try {
+          const r = await fetch('/api/sessions', { headers: { 'X-Simplibot-Key': apiKey } });
+          if (r.ok) {
+            const d = await r.json();
+            if (Array.isArray(d.sessions) && d.sessions.length) {
+              sessions = d.sessions;
+              activeId = d.activeId || d.sessions[0].id;
+              localStorage.setItem('simplibot_sessions', JSON.stringify(sessions));
+              localStorage.setItem('simplibot_active_id', activeId);
+            }
+          }
+        } catch {}
+        if (!sessions.length) createNewSession();
+        else {
+          if (!activeId || !sessions.some(s => s.id === activeId)) activeId = sessions[0].id;
+          renderSessions();
+          renderMessages();
+        }
+        pingServer();
+      })();
     }
 
     (async () => {
