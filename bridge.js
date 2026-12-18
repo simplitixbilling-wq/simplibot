@@ -1963,10 +1963,10 @@ const webServer = http.createServer(async (req, res) => {
         const testRes = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + realKey },
-          body: JSON.stringify({ model: mdl, messages: [{ role: "user", content: "Reply OK" }], max_tokens: 32 })
+          body: JSON.stringify({ model: mdl, messages: [{ role: "user", content: "Reply OK" }], max_tokens: 256 })
         });
         const d = await testRes.json().catch(() => ({}));
-        const reply = d.choices?.[0]?.message?.content || d.choices?.[0]?.message?.reasoning_content;
+        const reply = d.choices?.[0]?.message?.content || d.choices?.[0]?.message?.reasoning_content || d.choices?.[0]?.message?.reasoning;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({
           success: testRes.ok && !!reply,
